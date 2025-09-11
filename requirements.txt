@@ -1,0 +1,9 @@
+streamlit
+anthropic
+langchain
+langchain-openai
+langchain-chroma
+langchain-community
+chromadb
+pypdf
+python-dotenv
