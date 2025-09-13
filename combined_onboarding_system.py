@@ -1,10 +1,12 @@
 # combined_onboarding_system.py
 import asyncio
 from rag_docs_agent import DocumentationRAGAgent
+from intelligent_qa import IntelligentQAAgent
 
 class OnboardingOrchestrator:
     def __init__(self):
         self.docs_agent = DocumentationRAGAgent("./docs")
+        self.qa_agent = IntelligentQAAgent()
         self.conversation_context = {}
     
     async def process_user_request(self, user_input: str, user_id: str):
@@ -33,7 +35,9 @@ class OnboardingOrchestrator:
         doc_keywords = [
             'best practice', 'architecture', 'pattern', 'recommendation', 
             'guide', 'how should', 'what is the recommended', 'design',
-            'security best', 'performance', 'scalability', 'guidelines'
+            'security best', 'performance', 'scalability', 'guidelines',
+            'column6', 'ctv', 'platform', 'specification', 'requirements',
+            'siprocal'
         ]
         
         return any(keyword in user_input.lower() for keyword in doc_keywords)
@@ -77,32 +81,17 @@ class OnboardingOrchestrator:
         return requirements
     
     async def generate_response(self, results: dict, user_input: str) -> str:
-        """Combine documentation and AWS results into conversational response"""
+        """Generate intelligent response using the QA agent"""
         
-        response_parts = []
+        # Prepare retrieved documents
+        retrieved_docs = []
+        if 'documentation' in results and results['documentation'].get('success'):
+            retrieved_docs = results['documentation']['documents']
         
-        # Add documentation guidance
-        if 'documentation' in results:
-            docs = results['documentation']
-            if docs.get('success'):
-                response_parts.append("📚 **Based on our documentation:**")
-                
-                if 'recommendations' in docs:
-                    response_parts.append(docs['summary'])
-                else:
-                    # Summarize top documents
-                    for doc in docs['documents'][:2]:
-                        response_parts.append(f"• {doc['content'][:200]}...")
-        
-        # Add AWS operation results
+        # Prepare AWS context
+        aws_context = ""
         if 'aws_operations' in results:
-            aws = results['aws_operations']
-            if aws.get('success'):
-                response_parts.append(f"\n🚀 **AWS Deployment:**")
-                response_parts.append(aws['message'])
+            aws_context = f"AWS Operations: {results['aws_operations'].get('message', '')}"
         
-        # If no specific operations, provide guidance
-        if not response_parts:
-            response_parts.append("I can help you with AWS deployment or provide architectural guidance. What would you like to know?")
-        
-        return "\n".join(response_parts)
+        # Use the intelligent QA agent to generate response
+        return await self.qa_agent.answer_question(user_input, retrieved_docs, aws_context)

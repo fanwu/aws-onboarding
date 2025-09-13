@@ -33,6 +33,9 @@ env/
 docs_vectorstore/
 *.db
 
+# Company documents (keep private)
+docs/column6_design_docs/
+
 # IDE
 .vscode/
 .idea/

@@ -3,9 +3,12 @@ from langchain_chroma import Chroma
 from langchain_openai import OpenAIEmbeddings
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import DirectoryLoader, TextLoader
-from langchain_community.document_loaders import PyPDFLoader as PDFLoader
+from langchain_community.document_loaders import PyPDFLoader, UnstructuredWordDocumentLoader
+from langchain_community.document_loaders import UnstructuredExcelLoader, UnstructuredImageLoader
+from langchain_community.document_loaders import UnstructuredMarkdownLoader
 import chromadb
 import os
+from pathlib import Path
 
 class DocumentationRAGAgent:
     def __init__(self, docs_directory: str):
@@ -17,16 +20,42 @@ class DocumentationRAGAgent:
         """Load and index all documentation"""
         
         # Load different document types
-        loaders = [
-            DirectoryLoader(f"{self.docs_directory}/aws_best_practices", 
-                           glob="**/*.md", loader_cls=TextLoader),
-            DirectoryLoader(f"{self.docs_directory}/architecture_patterns", 
-                           glob="**/*.md", loader_cls=TextLoader),
+        loaders = []
+        
+        # Add loaders for each directory with multiple file formats
+        doc_dirs = [
+            "aws_best_practices",
+            "architecture_patterns", 
+            "column6_design_docs"
         ]
+        
+        for doc_dir in doc_dirs:
+            dir_path = f"{self.docs_directory}/{doc_dir}"
+            if os.path.exists(dir_path):
+                # Markdown files
+                loaders.append(DirectoryLoader(dir_path, glob="**/*.md", loader_cls=UnstructuredMarkdownLoader))
+                # PDF files
+                loaders.append(DirectoryLoader(dir_path, glob="**/*.pdf", loader_cls=PyPDFLoader))
+                # Word documents
+                loaders.append(DirectoryLoader(dir_path, glob="**/*.docx", loader_cls=UnstructuredWordDocumentLoader))
+                loaders.append(DirectoryLoader(dir_path, glob="**/*.doc", loader_cls=UnstructuredWordDocumentLoader))
+                # Excel files
+                loaders.append(DirectoryLoader(dir_path, glob="**/*.xlsx", loader_cls=UnstructuredExcelLoader))
+                loaders.append(DirectoryLoader(dir_path, glob="**/*.xls", loader_cls=UnstructuredExcelLoader))
+                # Image files (temporarily disabled due to complex dependencies)
+                # loaders.append(DirectoryLoader(dir_path, glob="**/*.jpg", loader_cls=UnstructuredImageLoader))
+                # loaders.append(DirectoryLoader(dir_path, glob="**/*.jpeg", loader_cls=UnstructuredImageLoader))
+                # loaders.append(DirectoryLoader(dir_path, glob="**/*.png", loader_cls=UnstructuredImageLoader))
+                # Text files
+                loaders.append(DirectoryLoader(dir_path, glob="**/*.txt", loader_cls=TextLoader))
         
         documents = []
         for loader in loaders:
-            documents.extend(loader.load())
+            try:
+                documents.extend(loader.load())
+            except Exception as e:
+                print(f"Warning: Failed to load documents with {loader}: {e}")
+                continue
         
         # Split documents
         text_splitter = RecursiveCharacterTextSplitter(
