@@ -22,3 +22,6 @@ pi-heif
 pdf2image
 layoutparser
 watchdog
+redis[hiredis]>=5.0.0
+redisvl
+langchain-redis

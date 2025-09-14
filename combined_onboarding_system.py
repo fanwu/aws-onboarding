@@ -8,9 +8,19 @@ class OnboardingOrchestrator:
         self.docs_agent = DocumentationRAGAgent("./docs")
         self.qa_agent = IntelligentQAAgent()
         self.conversation_context = {}
+        self._setup_complete = False
+    
+    async def ensure_setup(self):
+        """Ensure the system is properly set up"""
+        if not self._setup_complete:
+            await self.docs_agent.setup_vectorstore()
+            self._setup_complete = True
     
     async def process_user_request(self, user_input: str, user_id: str):
         """Main entry point - decides whether to use AWS MCP or RAG docs"""
+        
+        # Ensure system is set up
+        await self.ensure_setup()
         
         # Analyze what the user needs
         needs_aws_action = self.needs_aws_operation(user_input)
@@ -86,7 +96,20 @@ class OnboardingOrchestrator:
         # Prepare retrieved documents
         retrieved_docs = []
         if 'documentation' in results and results['documentation'].get('success'):
-            retrieved_docs = results['documentation']['documents']
+            # Debug: Log the actual keys in the documentation result
+            doc_result = results['documentation']
+            print(f"DEBUG: Documentation result keys: {list(doc_result.keys())}")
+            
+            # Try different possible keys for documents
+            if 'documents' in doc_result:
+                retrieved_docs = doc_result['documents']
+            elif 'docs' in doc_result:
+                retrieved_docs = doc_result['docs']
+            elif 'results' in doc_result:
+                retrieved_docs = doc_result['results']
+            else:
+                print(f"DEBUG: Full documentation result: {doc_result}")
+                retrieved_docs = []
         
         # Prepare AWS context
         aws_context = ""

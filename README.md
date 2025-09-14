@@ -2,26 +2,41 @@
 
 ## Setup
 
-1. Install dependencies:
+1. Install Redis (required for vector storage and caching):
+```bash
+# macOS
+brew install redis
+brew services start redis
+
+# Ubuntu/Debian
+sudo apt-get install redis-server
+sudo systemctl start redis-server
+
+# Or use Docker
+docker run -d -p 6379:6379 redis:latest
+```
+
+2. Install dependencies:
 ```bash
 pip install -r requirements.txt
 ```
 
-2. Set up environment variables:
+3. Set up environment variables:
 ```bash
 cp .env.example .env
-# Edit .env with your API keys
+# Edit .env with your API keys and Redis URL
 ```
 
-3. Run the application:
+4. Run the application:
 ```bash
 streamlit run chat_ui.py
 ```
 
-## API Keys Required
+## Requirements
 
-- OpenAI API key for document embeddings
-- Anthropic API key for chat interface
+- **OpenAI API key** for document embeddings
+- **Anthropic API key** for chat interface  
+- **Redis server** for vector storage and embedding cache
 
 ## Features
 
