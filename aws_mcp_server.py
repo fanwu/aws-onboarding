@@ -35,10 +35,8 @@ class AWSCloudControlClient:
         try:
             self.cloud_control = self.session.client('cloudcontrol', region_name=self.region)
             
-            # Enable debug logging for boto3 to see actual HTTP requests
-            boto3.set_stream_logger('boto3', logging.DEBUG)
-            boto3.set_stream_logger('botocore', logging.DEBUG)
-            boto3.set_stream_logger('botocore.endpoint', logging.DEBUG)
+            # Setup debug logging based on current logger level
+            self._setup_debug_logging()
             
             # Get the actual API endpoint from the client
             api_endpoint = self.cloud_control._endpoint.host
@@ -55,6 +53,19 @@ class AWSCloudControlClient:
         except Exception as e:
             logger.error(f"❌ Failed to initialize AWS client: {e}")
             raise
+    
+    def _setup_debug_logging(self):
+        """Setup boto3 debug logging if current logger is at DEBUG level"""
+        # Check both the module logger and root logger levels
+        module_level = logger.getEffectiveLevel()
+        root_level = logging.getLogger().getEffectiveLevel()
+        
+        # Enable boto3 debug logging if either is at DEBUG level
+        if module_level == logging.DEBUG or root_level == logging.DEBUG:
+            boto3.set_stream_logger('boto3', logging.DEBUG)
+            boto3.set_stream_logger('botocore', logging.DEBUG)
+            boto3.set_stream_logger('botocore.endpoint', logging.DEBUG)
+            logger.debug("🔧 Enabled boto3 debug logging")
     
     async def create_resource(self, type_name: str, desired_state: Dict[str, Any], client_token: str = None) -> Dict[str, Any]:
         """Create an AWS resource using Cloud Control API"""
@@ -255,12 +266,19 @@ class AWSCloudControlClient:
 # Initialize the MCP server
 server = Server("aws-cloud-control")
 
-# Initialize AWS client
-try:
-    aws_client = AWSCloudControlClient()
-except Exception as e:
-    logger.error(f"Failed to initialize AWS client: {e}")
-    aws_client = None
+# AWS client will be initialized lazily when needed
+aws_client = None
+
+def get_aws_client():
+    """Get or initialize the AWS client"""
+    global aws_client
+    if aws_client is None:
+        try:
+            aws_client = AWSCloudControlClient()
+        except Exception as e:
+            logger.error(f"Failed to initialize AWS client: {e}")
+            aws_client = None
+    return aws_client
 
 @server.list_tools()
 async def handle_list_tools() -> List[Tool]:
@@ -385,7 +403,8 @@ async def handle_list_tools() -> List[Tool]:
 async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> Sequence[types.TextContent | types.ImageContent | types.EmbeddedResource]:
     """Handle tool calls"""
     
-    if not aws_client:
+    client = get_aws_client()
+    if not client:
         return [types.TextContent(
             type="text",
             text="❌ AWS client not initialized. Check AWS credentials."
@@ -393,34 +412,34 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> Sequence[typ
     
     try:
         if name == "aws_create_resource":
-            result = await aws_client.create_resource(
+            result = await client.create_resource(
                 type_name=arguments["type_name"],
                 desired_state=arguments["desired_state"],
                 client_token=arguments.get("client_token")
             )
         elif name == "aws_get_resource":
-            result = await aws_client.get_resource(
+            result = await client.get_resource(
                 type_name=arguments["type_name"],
                 identifier=arguments["identifier"]
             )
         elif name == "aws_list_resources":
-            result = await aws_client.list_resources(
+            result = await client.list_resources(
                 type_name=arguments["type_name"],
                 max_results=arguments.get("max_results", 20)
             )
         elif name == "aws_update_resource":
-            result = await aws_client.update_resource(
+            result = await client.update_resource(
                 type_name=arguments["type_name"],
                 identifier=arguments["identifier"],
                 patch_document=arguments["patch_document"]
             )
         elif name == "aws_delete_resource":
-            result = await aws_client.delete_resource(
+            result = await client.delete_resource(
                 type_name=arguments["type_name"],
                 identifier=arguments["identifier"]
             )
         elif name == "aws_get_operation_status":
-            result = await aws_client.get_operation_status(
+            result = await client.get_operation_status(
                 request_token=arguments["request_token"]
             )
         else:

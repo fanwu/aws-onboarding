@@ -351,6 +351,10 @@ if __name__ == "__main__":
             format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
         )
         
+        # Also set the aws-mcp-server logger level specifically
+        aws_logger = logging.getLogger('aws-mcp-server')
+        aws_logger.setLevel(log_level)
+        
         if command == "quick":
             asyncio.run(quick_test())
         elif command == "create":
