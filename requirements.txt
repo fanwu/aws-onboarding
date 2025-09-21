@@ -25,3 +25,6 @@ watchdog
 redis[hiredis]>=5.0.0
 redisvl
 langchain-redis
+mcp
+boto3
+botocore
