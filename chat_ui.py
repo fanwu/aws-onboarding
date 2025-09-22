@@ -47,9 +47,19 @@ if prompt := st.chat_input("Ask about deployment or architecture..."):
     
     with st.chat_message("assistant"):
         with st.spinner("Searching docs and checking AWS..."):
-            response = asyncio.run(st.session_state.orchestrator.process_user_request(
-                prompt, 
-                user_id="demo_user"
-            ))
+            # Simple approach: use asyncio.run in a clean way
+            try:
+                # Create a new event loop for this request
+                import nest_asyncio
+                nest_asyncio.apply()
+                
+                response = asyncio.run(st.session_state.orchestrator.process_user_request(
+                    prompt, 
+                    user_id="demo_user"
+                ))
+            except Exception as e:
+                st.error(f"Error processing request: {e}")
+                response = "I encountered an error processing your request. Please try again."
+            
             st.markdown(response)
             st.session_state.messages.append({"role": "assistant", "content": response})

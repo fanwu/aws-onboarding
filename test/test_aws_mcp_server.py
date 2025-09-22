@@ -736,6 +736,7 @@ def show_help():
     print("  quick        Quick test (credentials + S3 list + MCP basics)")
     print("  readonly     Read-only tests including MCP server tests (same as default)")
     print("  create       All tests including resource creation")
+    print("  subprocess   Test MCP server as subprocess with JSON-RPC")
     print("  help         Show this help")
     print()
     print("Flags:")
@@ -754,6 +755,132 @@ def show_help():
     print("  python test_aws_mcp_server.py --debug   # Read-only tests with debug logs")
     print("  python test_aws_mcp_server.py quick     # Just basics")
     print("  python test_aws_mcp_server.py create --debug  # Full tests with debug logs")
+
+async def test_mcp_server_subprocess():
+    """Test MCP server as subprocess with debug logging"""
+    print("\n📡 Testing MCP Server as Subprocess")
+    print("=" * 45)
+    
+    try:
+        print("   🧪 Starting MCP server subprocess...")
+        
+        # Get the server path
+        server_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "aws_mcp_server.py")
+        
+        # Start server
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, server_path,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        
+        print(f"   📊 Process started with PID: {process.pid}")
+        
+        # Wait a moment for startup
+        await asyncio.sleep(1.0)
+        
+        # Check if process is still running
+        if process.returncode is not None:
+            print(f"   💀 Process exited with code: {process.returncode}")
+            stderr_output = await process.stderr.read()
+            stdout_output = await process.stdout.read()
+            print(f"   📄 STDERR: {stderr_output.decode()}")
+            print(f"   📄 STDOUT: {stdout_output.decode()}")
+            return False
+        else:
+            print("   ✅ Process still running after 1 second")
+            
+            # Try to capture any stderr that might be available
+            try:
+                stderr_data = process.stderr.read_nowait()
+                if stderr_data:
+                    print(f"   📄 STDERR (startup): {stderr_data.decode()}")
+                else:
+                    print("   📄 No stderr data from startup")
+            except:
+                print("   📄 No stderr data ready")
+                
+            # Send initialization message
+            init_msg = '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}}\n'
+            print("   📤 Sending JSON-RPC initialization message...")
+            process.stdin.write(init_msg.encode())
+            await process.stdin.drain()
+            
+            # Read initialization response
+            try:
+                init_data = await asyncio.wait_for(process.stdout.readline(), timeout=3.0)
+                if init_data:
+                    init_response_text = init_data.decode().strip()
+                    print(f"   📥 Init response: {init_response_text}")
+                    init_response = json.loads(init_response_text)
+                    
+                    if "result" in init_response:
+                        print("   ✅ MCP server responded to initialization")
+                        
+                        # Send "initialized" notification to complete handshake
+                        initialized_msg = '{"jsonrpc": "2.0", "method": "notifications/initialized"}\n'
+                        print("   📤 Sending initialized notification...")
+                        process.stdin.write(initialized_msg.encode())
+                        await process.stdin.drain()
+                        
+                        # Small delay for notification processing
+                        await asyncio.sleep(0.1)
+                        
+                        # Now try tools/list
+                        tools_msg = '{"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}\n'
+                        print("   📤 Sending tools/list message...")
+                        process.stdin.write(tools_msg.encode())
+                        await process.stdin.drain()
+                        
+                        # Read tools response
+                        tools_data = await asyncio.wait_for(process.stdout.readline(), timeout=3.0)
+                        if tools_data:
+                            tools_response_text = tools_data.decode().strip()
+                            print(f"   📋 Tools response: {tools_response_text[:200]}...")
+                            tools_response = json.loads(tools_response_text)
+                            
+                            if "result" in tools_response and "tools" in tools_response["result"]:
+                                tools_count = len(tools_response["result"]["tools"])
+                                print(f"   ✅ MCP server listed {tools_count} tools")
+                                return True
+                            else:
+                                print(f"   ❌ Tools error: {tools_response.get('error', 'Unknown')}")
+                                return False
+                        else:
+                            print("   ❌ No tools response")
+                            return False
+                    else:
+                        print(f"   ❌ Init error: {init_response.get('error', 'Unknown')}")
+                        return False
+                else:
+                    print("   ❌ No stdout response to initialization")
+                    return False
+                
+            except asyncio.TimeoutError:
+                print("   ⏰ No response within timeout")
+                
+                # Check for any stderr after timeout
+                try:
+                    stderr_data = await asyncio.wait_for(process.stderr.read(2048), timeout=0.5)
+                    if stderr_data:
+                        print(f"   📄 STDERR after timeout: {stderr_data.decode()}")
+                except asyncio.TimeoutError:
+                    print("   📄 No stderr available")
+                    
+                return False
+            except json.JSONDecodeError as e:
+                print(f"   ❌ Invalid JSON response: {e}")
+                return False
+            finally:
+                # Clean up
+                process.terminate()
+                await process.wait()
+                print("   🧹 Process terminated")
+                
+    except Exception as e:
+        print(f"   ❌ Error in subprocess test: {e}")
+        return False
 
 if __name__ == "__main__":
     # Filter out --debug flag and get the command
@@ -787,6 +914,8 @@ if __name__ == "__main__":
                 asyncio.run(run_all_tests_with_creation())
             else:
                 print("Test cancelled.")
+        elif command == "subprocess":
+            asyncio.run(test_mcp_server_subprocess())
         elif command == "readonly":
             asyncio.run(run_read_only_tests())
         else:

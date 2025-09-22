@@ -283,6 +283,7 @@ def get_aws_client():
 @server.list_tools()
 async def handle_list_tools() -> List[Tool]:
     """List available AWS tools"""
+    logger.debug("🔧 MCP: handle_list_tools called")
     return [
         Tool(
             name="aws_create_resource",
@@ -403,8 +404,11 @@ async def handle_list_tools() -> List[Tool]:
 async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> Sequence[types.TextContent | types.ImageContent | types.EmbeddedResource]:
     """Handle tool calls"""
     
+    logger.debug(f"🛠️ MCP: handle_call_tool called with name='{name}', arguments={arguments}")
+    
     client = get_aws_client()
     if not client:
+        logger.debug("❌ MCP: AWS client not initialized")
         return [types.TextContent(
             type="text",
             text="❌ AWS client not initialized. Check AWS credentials."
@@ -459,20 +463,26 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> Sequence[typ
 
 async def main():
     """Run the MCP server"""
-    # Run the server using stdin/stdout streams
+    logger.debug("🚀 MCP: Starting AWS MCP server")
+    
+    # Run the server using stdin/stdout streams  
     async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
-        await server.run(
-            read_stream,
-            write_stream,
-            InitializationOptions(
-                server_name="aws-cloud-control",
-                server_version="1.0.0",
-                capabilities=server.get_capabilities(
-                    notification_options=None,
-                    experimental_capabilities=None,
-                )
+        logger.debug("📡 MCP: stdio_server started, waiting for connections")
+        logger.debug("📍 MCP: About to call server.run()")
+        
+        try:
+            logger.debug("🔧 MCP: Starting server.run() with minimal options...")
+            # Try without any custom initialization options first
+            await server.run(
+                read_stream,
+                write_stream,
+                server.create_initialization_options()
             )
-        )
+        except Exception as e:
+            logger.error(f"💥 MCP: Server.run() failed: {e}")
+            import traceback
+            logger.error(f"💥 MCP: Full traceback: {traceback.format_exc()}")
+            raise
 
 if __name__ == "__main__":
     asyncio.run(main())

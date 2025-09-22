@@ -1,7 +1,12 @@
 # combined_onboarding_system.py
 import asyncio
+import logging
+import re
 from rag_docs_agent import DocumentationRAGAgent
 from intelligent_qa import IntelligentQAAgent
+from aws_mcp_client import get_mcp_client, cleanup_mcp_client
+
+logger = logging.getLogger(__name__)
 
 class OnboardingOrchestrator:
     def __init__(self):
@@ -9,36 +14,106 @@ class OnboardingOrchestrator:
         self.qa_agent = IntelligentQAAgent()
         self.conversation_context = {}
         self._setup_complete = False
+        self._mcp_client = None
     
     async def ensure_setup(self):
         """Ensure the system is properly set up"""
         if not self._setup_complete:
             await self.docs_agent.setup_vectorstore()
+            try:
+                self._mcp_client = await get_mcp_client()
+                logger.info("AWS MCP client initialized successfully")
+            except Exception as e:
+                logger.warning(f"AWS MCP client initialization failed: {e}")
+                self._mcp_client = None
             self._setup_complete = True
     
     async def process_user_request(self, user_input: str, user_id: str):
-        """Main entry point - decides whether to use AWS MCP or RAG docs"""
+        """Main entry point - uses LLM to intelligently analyze user intent"""
         
         # Ensure system is set up
         await self.ensure_setup()
         
-        # Analyze what the user needs
-        needs_aws_action = self.needs_aws_operation(user_input)
-        needs_documentation = self.needs_documentation_lookup(user_input)
+        # Use LLM to analyze user intent
+        intent_analysis = await self.analyze_user_intent(user_input)
         
         results = {}
         
         # Get documentation context if needed
-        if needs_documentation:
+        if intent_analysis.get('needs_documentation'):
             doc_results = await self.get_relevant_docs(user_input)
             results['documentation'] = doc_results
         
-        # Execute AWS operations if needed (placeholder)
-        if needs_aws_action:
-            results['aws_operations'] = {"success": True, "message": "AWS deployment would happen here (placeholder)"}
+        # Execute AWS operations if needed
+        if intent_analysis.get('needs_aws_action') and self._mcp_client:
+            aws_results = await self.handle_aws_operations(user_input, intent_analysis)
+            results['aws_operations'] = aws_results
+        elif intent_analysis.get('needs_aws_action') and not self._mcp_client:
+            results['aws_operations'] = {
+                "success": False, 
+                "error": "AWS MCP client not available. Please check AWS credentials and configuration."
+            }
         
         # Generate contextual response
-        return await self.generate_response(results, user_input)
+        return await self.generate_response(results, user_input, intent_analysis)
+    
+    async def analyze_user_intent(self, user_input: str) -> dict:
+        """Use LLM to analyze user intent and determine what actions are needed"""
+        
+        intent_prompt = f"""
+Analyze the following user message and determine their intent. Respond with a JSON object containing:
+
+1. needs_aws_action: (boolean) - Does the user want to perform AWS operations like listing, creating, updating, or deleting resources?
+2. needs_documentation: (boolean) - Does the user want information about best practices, architecture patterns, or guidance?
+3. aws_operation_type: (string) - If needs_aws_action is true, what type: "list", "create", "get", "update", "delete", or "unknown"
+4. aws_resource_type: (string) - If needs_aws_action is true, what AWS resource type (e.g., "AWS::S3::Bucket", "AWS::EC2::Instance", etc.)
+5. specific_identifier: (string or null) - If asking about a specific resource, what's the identifier?
+6. intent_summary: (string) - Brief summary of what the user wants
+
+User message: "{user_input}"
+
+Examples:
+- "Show me my S3 buckets" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "list", "aws_resource_type": "AWS::S3::Bucket", "specific_identifier": null, "intent_summary": "List S3 buckets"}}
+- "What are the best practices for database architecture?" → {{"needs_aws_action": false, "needs_documentation": true, "aws_operation_type": "unknown", "aws_resource_type": null, "specific_identifier": null, "intent_summary": "Database architecture best practices"}}
+- "Create an S3 bucket for my project" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "create", "aws_resource_type": "AWS::S3::Bucket", "specific_identifier": null, "intent_summary": "Create S3 bucket"}}
+
+Respond only with the JSON object:
+"""
+        
+        try:
+            # Use the QA agent's underlying LLM to analyze intent
+            response = self.qa_agent.anthropic_client.messages.create(
+                model="claude-3-haiku-20240307",
+                max_tokens=300,
+                messages=[{"role": "user", "content": intent_prompt}]
+            )
+            
+            # Parse the JSON response
+            intent_text = response.content[0].text.strip()
+            
+            # Clean up the response (remove any markdown formatting)
+            if intent_text.startswith("```json"):
+                intent_text = intent_text.replace("```json", "").replace("```", "").strip()
+            elif intent_text.startswith("```"):
+                intent_text = intent_text.replace("```", "").strip()
+            
+            import json
+            intent_analysis = json.loads(intent_text)
+            
+            logger.debug(f"Intent analysis for '{user_input}': {intent_analysis}")
+            return intent_analysis
+            
+        except Exception as e:
+            logger.error(f"Error analyzing user intent: {e}")
+            # Fallback to simple keyword analysis
+            return {
+                "needs_aws_action": self.needs_aws_operation(user_input),
+                "needs_documentation": self.needs_documentation_lookup(user_input),
+                "aws_operation_type": self.analyze_aws_operation_type(user_input),
+                "aws_resource_type": self.extract_resource_type(user_input),
+                "specific_identifier": None,
+                "intent_summary": "Fallback analysis due to LLM error"
+            }
     
     def needs_documentation_lookup(self, user_input: str) -> bool:
         """Check if user is asking about best practices, patterns, or guidance"""
@@ -56,10 +131,178 @@ class OnboardingOrchestrator:
         """Check if user wants to actually deploy/create something"""
         action_keywords = [
             'deploy', 'create', 'setup', 'launch', 'build', 'configure',
-            'provision', 'start deployment', 'make it live'
+            'provision', 'start deployment', 'make it live', 'show me my',
+            'list my', 'what aws', 'check my aws', 'delete', 'remove',
+            'update', 'modify', 'change my aws', 'get details of'
         ]
         
         return any(keyword in user_input.lower() for keyword in action_keywords)
+    
+    def analyze_aws_operation_type(self, user_input: str) -> str:
+        """Analyze what type of AWS operation the user wants"""
+        user_lower = user_input.lower()
+        
+        # Check for listing operations
+        if any(keyword in user_lower for keyword in ['list', 'show me', 'what aws', 'check my aws']):
+            return 'list'
+        
+        # Check for creation operations
+        if any(keyword in user_lower for keyword in ['create', 'deploy', 'launch', 'setup', 'provision']):
+            return 'create'
+        
+        # Check for deletion operations
+        if any(keyword in user_lower for keyword in ['delete', 'remove', 'destroy']):
+            return 'delete'
+        
+        # Check for update operations
+        if any(keyword in user_lower for keyword in ['update', 'modify', 'change']):
+            return 'update'
+        
+        # Check for get details operations
+        if any(keyword in user_lower for keyword in ['details', 'info', 'describe', 'get']):
+            return 'get'
+        
+        return 'unknown'
+    
+    def extract_resource_type(self, user_input: str) -> str:
+        """Extract AWS resource type from user input"""
+        user_lower = user_input.lower()
+        
+        # Common AWS resource patterns
+        if any(keyword in user_lower for keyword in ['bucket', 's3']):
+            return 'AWS::S3::Bucket'
+        elif any(keyword in user_lower for keyword in ['instance', 'ec2', 'server']):
+            return 'AWS::EC2::Instance'
+        elif any(keyword in user_lower for keyword in ['lambda', 'function']):
+            return 'AWS::Lambda::Function'
+        elif any(keyword in user_lower for keyword in ['rds', 'database']):
+            return 'AWS::RDS::DBInstance'
+        elif any(keyword in user_lower for keyword in ['vpc', 'network']):
+            return 'AWS::EC2::VPC'
+        elif any(keyword in user_lower for keyword in ['security group', 'firewall']):
+            return 'AWS::EC2::SecurityGroup'
+        
+        # Default to S3 buckets for general listing
+        return 'AWS::S3::Bucket'
+    
+    async def handle_aws_operations(self, user_input: str, intent_analysis: dict) -> dict:
+        """Handle AWS operations through MCP client using LLM intent analysis"""
+        try:
+            operation_type = intent_analysis.get('aws_operation_type', 'unknown')
+            
+            if operation_type == 'list':
+                return await self.handle_list_operation(user_input, intent_analysis)
+            elif operation_type == 'create':
+                return await self.handle_create_operation(user_input, intent_analysis)
+            elif operation_type == 'get':
+                return await self.handle_get_operation(user_input, intent_analysis)
+            elif operation_type == 'update':
+                return await self.handle_update_operation(user_input, intent_analysis)
+            elif operation_type == 'delete':
+                return await self.handle_delete_operation(user_input, intent_analysis)
+            else:
+                return {
+                    "success": False,
+                    "error": f"Unknown AWS operation type: {operation_type}",
+                    "intent_summary": intent_analysis.get('intent_summary', 'Unknown intent')
+                }
+        except Exception as e:
+            logger.error(f"Error handling AWS operation: {e}")
+            return {
+                "success": False,
+                "error": f"Failed to execute AWS operation: {str(e)}"
+            }
+    
+    async def handle_list_operation(self, user_input: str, intent_analysis: dict) -> dict:
+        """Handle AWS resource listing operations"""
+        resource_type = intent_analysis.get('aws_resource_type', 'AWS::S3::Bucket')
+        
+        result = await self._mcp_client.list_aws_resources(resource_type, max_results=10)
+        
+        if result.get('success'):
+            resources = result.get('resources', [])
+            return {
+                "success": True,
+                "operation": "list",
+                "resource_type": resource_type,
+                "count": len(resources),
+                "resources": resources,
+                "message": f"Found {len(resources)} {resource_type} resources",
+                "intent_summary": intent_analysis.get('intent_summary', 'List resources')
+            }
+        else:
+            return {
+                "success": False,
+                "operation": "list",
+                "error": result.get('error', 'Unknown error'),
+                "resource_type": resource_type,
+                "intent_summary": intent_analysis.get('intent_summary', 'List resources')
+            }
+    
+    async def handle_create_operation(self, user_input: str, intent_analysis: dict) -> dict:
+        """Handle AWS resource creation operations"""
+        resource_type = intent_analysis.get('aws_resource_type', 'Unknown')
+        
+        return {
+            "success": True,
+            "operation": "create",
+            "resource_type": resource_type,
+            "message": f"I can help you create {resource_type} resources! Please specify the configuration details you'd like.",
+            "note": "Resource creation requires specific parameters. Please provide more details about what you want to create.",
+            "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
+        }
+    
+    async def handle_get_operation(self, user_input: str, intent_analysis: dict) -> dict:
+        """Handle getting details of specific AWS resources"""
+        resource_type = intent_analysis.get('aws_resource_type', 'Unknown')
+        identifier = intent_analysis.get('specific_identifier')
+        
+        if identifier:
+            # Try to get the specific resource
+            result = await self._mcp_client.get_aws_resource(resource_type, identifier)
+            return {
+                "success": result.get('success', False),
+                "operation": "get",
+                "resource_type": resource_type,
+                "identifier": identifier,
+                "data": result,
+                "intent_summary": intent_analysis.get('intent_summary', 'Get resource details')
+            }
+        else:
+            return {
+                "success": True,
+                "operation": "get",
+                "resource_type": resource_type,
+                "message": f"I can help you get details of specific {resource_type} resources! Please specify which resource you'd like to examine.",
+                "note": "For example: 'Get details of S3 bucket my-bucket-name'",
+                "intent_summary": intent_analysis.get('intent_summary', 'Get resource details')
+            }
+    
+    async def handle_update_operation(self, user_input: str, intent_analysis: dict) -> dict:
+        """Handle AWS resource update operations"""
+        resource_type = intent_analysis.get('aws_resource_type', 'Unknown')
+        
+        return {
+            "success": True,
+            "operation": "update",
+            "resource_type": resource_type,
+            "message": f"I can help you update {resource_type} resources! Please specify what changes you'd like to make.",
+            "note": "Updates require specific resource identifiers and modification details.",
+            "intent_summary": intent_analysis.get('intent_summary', 'Update resource')
+        }
+    
+    async def handle_delete_operation(self, user_input: str, intent_analysis: dict) -> dict:
+        """Handle AWS resource deletion operations"""
+        resource_type = intent_analysis.get('aws_resource_type', 'Unknown')
+        
+        return {
+            "success": True,
+            "operation": "delete",
+            "resource_type": resource_type,
+            "message": f"I can help you delete {resource_type} resources, but I'll always ask for confirmation first for safety.",
+            "note": "Please specify exactly what resource you want to delete and I'll guide you through the process safely.",
+            "intent_summary": intent_analysis.get('intent_summary', 'Delete resource')
+        }
     
     async def get_relevant_docs(self, user_input: str):
         """Get documentation relevant to user's question"""
@@ -90,7 +333,7 @@ class OnboardingOrchestrator:
             requirements.append('security')
         return requirements
     
-    async def generate_response(self, results: dict, user_input: str) -> str:
+    async def generate_response(self, results: dict, user_input: str, intent_analysis: dict = None) -> str:
         """Generate intelligent response using the QA agent"""
         
         # Prepare retrieved documents
@@ -114,7 +357,30 @@ class OnboardingOrchestrator:
         # Prepare AWS context
         aws_context = ""
         if 'aws_operations' in results:
-            aws_context = f"AWS Operations: {results['aws_operations'].get('message', '')}"
+            aws_result = results['aws_operations']
+            if aws_result.get('success'):
+                # Format successful AWS operation results
+                if aws_result.get('operation') == 'list':
+                    resources = aws_result.get('resources', [])
+                    resource_type = aws_result.get('resource_type', 'resources')
+                    aws_context = f"AWS List Operation: Found {len(resources)} {resource_type}:\n"
+                    for i, resource in enumerate(resources[:5], 1):  # Show first 5
+                        identifier = resource.get('identifier', 'Unknown')
+                        aws_context += f"  {i}. {identifier}\n"
+                    if len(resources) > 5:
+                        aws_context += f"  ... and {len(resources) - 5} more\n"
+                else:
+                    aws_context = f"AWS {aws_result.get('operation', 'Operation')}: {aws_result.get('message', 'Completed')}"
+            else:
+                aws_context = f"AWS Operation Failed: {aws_result.get('error', 'Unknown error')}"
+        
+        # Prepare intent context
+        intent_context = ""
+        if intent_analysis:
+            intent_context = f"User Intent: {intent_analysis.get('intent_summary', 'Unknown')}"
+        
+        # Enhanced context for QA agent
+        full_context = f"{aws_context}\n{intent_context}".strip()
         
         # Use the intelligent QA agent to generate response
-        return await self.qa_agent.answer_question(user_input, retrieved_docs, aws_context)
+        return await self.qa_agent.answer_question(user_input, retrieved_docs, full_context)

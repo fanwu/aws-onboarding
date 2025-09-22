@@ -28,3 +28,7 @@ langchain-redis
 mcp
 boto3
 botocore
+nest_asyncio
+selenium
+pytest
+requests
