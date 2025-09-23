@@ -1,16 +1,15 @@
 # enhanced_chat_ui.py
 import streamlit as st
-from anthropic import Anthropic
-from combined_onboarding_system import OnboardingOrchestrator
-import asyncio
 import os
+import logging
 from dotenv import load_dotenv
+from streamlit_async_helper import LoopThread
+from async_orchestrator_factory import create_orchestrator_async, AsyncOrchestratorWrapper
 
 # Load environment variables
 load_dotenv()
 
 # Configure logging to show INFO level
-import logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -18,9 +17,34 @@ logging.basicConfig(
 
 st.title("🚀 AWS Deployment Assistant with Smart Documentation")
 
-# Initialize systems
-if 'orchestrator' not in st.session_state:
-    st.session_state.orchestrator = OnboardingOrchestrator()
+# Initialize async orchestrator using the LoopThread pattern
+@st.cache_resource(show_spinner="🔄 Initializing AWS assistant...")
+def get_async_orchestrator():
+    """
+    Create and cache the async orchestrator with background event loop.
+    
+    This runs once per Streamlit session and creates:
+    1. A background thread with asyncio event loop
+    2. An orchestrator with MCP client in that loop
+    3. A sync wrapper for Streamlit to use
+    """
+    try:
+        # Create background event loop
+        loop_thread = LoopThread()
+        
+        # Initialize orchestrator in the background loop
+        orchestrator = loop_thread.run(create_orchestrator_async(), timeout=30)
+        
+        # Create sync wrapper
+        wrapper = AsyncOrchestratorWrapper(loop_thread, orchestrator)
+        
+        return wrapper
+    except Exception as e:
+        st.error(f"Failed to initialize AWS assistant: {e}")
+        st.stop()
+
+# Get the cached orchestrator wrapper
+orchestrator_wrapper = get_async_orchestrator()
 
 if 'messages' not in st.session_state:
     st.session_state.messages = [{
@@ -32,6 +56,23 @@ if 'messages' not in st.session_state:
 
 What would you like to know about deploying your application?"""
     }]
+
+# Add status sidebar for debugging
+with st.sidebar:
+    st.header("🔧 System Status")
+    
+    try:
+        status = orchestrator_wrapper.get_status()
+        
+        st.metric("Event Loop", "🟢 Running" if status["loop_running"] else "🔴 Stopped")
+        st.metric("MCP Client", "🟢 Available" if status["mcp_client_available"] else "🔴 Unavailable")
+        st.metric("Setup", "🟢 Complete" if status["setup_complete"] else "🔴 Incomplete")
+        
+        if st.button("🔄 Refresh Status"):
+            st.rerun()
+            
+    except Exception as e:
+        st.error(f"Status check failed: {e}")
 
 # Chat interface
 for message in st.session_state.messages:
@@ -47,16 +88,13 @@ if prompt := st.chat_input("Ask about deployment or architecture..."):
     
     with st.chat_message("assistant"):
         with st.spinner("Searching docs and checking AWS..."):
-            # Simple approach: use asyncio.run in a clean way
             try:
-                # Create a new event loop for this request
-                import nest_asyncio
-                nest_asyncio.apply()
-                
-                response = asyncio.run(st.session_state.orchestrator.process_user_request(
+                # Use the sync wrapper - no event loop conflicts!
+                response = orchestrator_wrapper.process_user_request(
                     prompt, 
-                    user_id="demo_user"
-                ))
+                    user_id="demo_user",
+                    timeout=60.0
+                )
             except Exception as e:
                 st.error(f"Error processing request: {e}")
                 response = "I encountered an error processing your request. Please try again."

@@ -107,6 +107,15 @@ class ChatUITester:
             initial_count = len(initial_messages)
             print(f"   📊 Initial message count: {initial_count}")
             
+            # Wait for the system to be ready (look for System Status in sidebar)
+            try:
+                WebDriverWait(self.driver, 60).until(
+                    EC.presence_of_element_located((By.XPATH, "//*[contains(text(), 'System Status')]"))
+                )
+                print("   ✅ System initialization detected")
+            except:
+                print("   ⚠️  System Status not found, proceeding anyway")
+            
             # Find the chat input
             chat_input = WebDriverWait(self.driver, 10).until(
                 EC.element_to_be_clickable((By.CSS_SELECTOR, "[data-testid='stChatInput'] textarea"))
@@ -137,18 +146,40 @@ class ChatUITester:
             except:
                 print("   ⚠️  Spinner didn't disappear or processing took too long")
             
-            # Wait for new messages to appear
+            # Wait for new messages to appear - try multiple selectors
             expected_count = initial_count + 2  # user message + assistant response
             print(f"   ⏳ Waiting for message count to reach {expected_count}...")
             
+            # Try different message selectors in case Streamlit changed
+            message_selectors = [
+                "[data-testid='chatMessage']",
+                "[data-testid='stChatMessage']", 
+                ".stChatMessage",
+                "[class*='chatMessage']",
+                "[class*='ChatMessage']"
+            ]
+            
+            def count_messages(driver):
+                for selector in message_selectors:
+                    elements = driver.find_elements(By.CSS_SELECTOR, selector)
+                    if elements:
+                        print(f"   📊 Found {len(elements)} messages with selector: {selector}")
+                        return len(elements)
+                return 0
+            
             try:
                 WebDriverWait(self.driver, 30).until(
-                    lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "[data-testid='chatMessage']")) >= expected_count
+                    lambda driver: count_messages(driver) >= expected_count
                 )
                 
-                # Get final message count
-                final_messages = self.driver.find_elements(By.CSS_SELECTOR, "[data-testid='chatMessage']")
-                final_count = len(final_messages)
+                # Get final message count using the working selector
+                final_count = count_messages(self.driver)
+                final_messages = []
+                for selector in message_selectors:
+                    elements = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    if elements:
+                        final_messages = elements
+                        break
                 print(f"   📊 Final message count: {final_count}")
                 
                 if final_count >= expected_count:
