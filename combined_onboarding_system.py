@@ -1,7 +1,8 @@
 # combined_onboarding_system.py
 import asyncio
+import json
 import logging
-import re
+import uuid
 from rag_docs_agent import DocumentationRAGAgent
 from intelligent_qa import IntelligentQAAgent
 from aws_mcp_client import get_mcp_client, cleanup_mcp_client
@@ -61,21 +62,42 @@ class OnboardingOrchestrator:
         """Use LLM to analyze user intent and determine what actions are needed"""
         
         intent_prompt = f"""
-Analyze the following user message and determine their intent. Respond with a JSON object containing:
+Analyze the following user message and determine their intent. Respond with a JSON object containing (use double quotes for all keys/strings and ensure valid JSON):
 
 1. needs_aws_action: (boolean) - Does the user want to perform AWS operations like listing, creating, updating, or deleting resources?
 2. needs_documentation: (boolean) - Does the user want information about best practices, architecture patterns, or guidance?
 3. aws_operation_type: (string) - If needs_aws_action is true, what type: "list", "create", "get", "update", "delete", or "unknown"
 4. aws_resource_type: (string) - If needs_aws_action is true, what AWS resource type (e.g., "AWS::S3::Bucket", "AWS::EC2::Instance", etc.)
 5. specific_identifier: (string or null) - If asking about a specific resource, what's the identifier?
-6. intent_summary: (string) - Brief summary of what the user wants
+6. aws_region: (string or null) - If a specific AWS region is mentioned, what region? (e.g., "us-east-1", "us-west-2", "eu-west-1", etc.)
+7. intent_summary: (string) - Brief summary of what the user wants
+8. resource_properties: (object) - For create/update requests, best-guess JSON object of Cloud Control API properties (use {{}} if details are unknown)
+9. missing_required_properties: (array of strings) - Required properties you could not determine from the request
+10. list_all_resources: (boolean) - If the user explicitly asks for "all" resources, return true so we fetch every page
+
+Rules:
+- When the user mentions a specific resource name, extract it and add the appropriate property (for example, for AWS::S3::Bucket set {{"BucketName": "the-name"}}).
+- Do not invent values; leave properties empty only when the user provided no clues.
 
 User message: "{user_input}"
 
 Examples:
-- "Show me my S3 buckets" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "list", "aws_resource_type": "AWS::S3::Bucket", "specific_identifier": null, "intent_summary": "List S3 buckets"}}
-- "What are the best practices for database architecture?" → {{"needs_aws_action": false, "needs_documentation": true, "aws_operation_type": "unknown", "aws_resource_type": null, "specific_identifier": null, "intent_summary": "Database architecture best practices"}}
-- "Create an S3 bucket for my project" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "create", "aws_resource_type": "AWS::S3::Bucket", "specific_identifier": null, "intent_summary": "Create S3 bucket"}}
+- "Show me my S3 buckets" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "list", "aws_resource_type": "AWS::S3::Bucket", "specific_identifier": null, "aws_region": null, "intent_summary": "List S3 buckets", "resource_properties": {{}}, "missing_required_properties": []}}
+- "List EC2 instances in us-west-2" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "list", "aws_resource_type": "AWS::EC2::Instance", "specific_identifier": null, "aws_region": "us-west-2", "intent_summary": "List EC2 instances in us-west-2", "resource_properties": {{}}, "missing_required_properties": []}}
+- "What are my S3 buckets in Oregon?" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "list", "aws_resource_type": "AWS::S3::Bucket", "specific_identifier": null, "aws_region": "us-west-2", "intent_summary": "List S3 buckets in Oregon (us-west-2)", "resource_properties": {{}}, "missing_required_properties": []}}
+- "Create an S3 bucket called logs-prod" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "create", "aws_resource_type": "AWS::S3::Bucket", "specific_identifier": null, "aws_region": null, "intent_summary": "Create S3 bucket logs-prod", "resource_properties": {{"BucketName": "logs-prod"}}, "missing_required_properties": [], "list_all_resources": false}}
+- "List all of my S3 buckets" → {{"needs_aws_action": true, "needs_documentation": false, "aws_operation_type": "list", "aws_resource_type": "AWS::S3::Bucket", "specific_identifier": null, "aws_region": null, "intent_summary": "List every S3 bucket", "resource_properties": {{}}, "missing_required_properties": [], "list_all_resources": true}}
+- "What are the best practices for database architecture?" → {{"needs_aws_action": false, "needs_documentation": true, "aws_operation_type": "unknown", "aws_resource_type": null, "specific_identifier": null, "aws_region": null, "intent_summary": "Database architecture best practices", "resource_properties": {{}}, "missing_required_properties": []}}
+
+Common region mappings:
+- Oregon = us-west-2
+- Virginia = us-east-1
+- California = us-west-1
+- Ireland = eu-west-1
+- London = eu-west-2
+- Frankfurt = eu-central-1
+- Tokyo = ap-northeast-1
+- Sydney = ap-southeast-2
 
 Respond only with the JSON object:
 """
@@ -97,8 +119,25 @@ Respond only with the JSON object:
             elif intent_text.startswith("```"):
                 intent_text = intent_text.replace("```", "").strip()
             
-            import json
             intent_analysis = json.loads(intent_text)
+
+            resource_properties = intent_analysis.get('resource_properties', {})
+            if isinstance(resource_properties, str):
+                try:
+                    resource_properties = json.loads(resource_properties)
+                except json.JSONDecodeError:
+                    resource_properties = {}
+            intent_analysis['resource_properties'] = resource_properties if isinstance(resource_properties, dict) else {}
+
+            missing_properties = intent_analysis.get('missing_required_properties', [])
+            if isinstance(missing_properties, str):
+                missing_properties = [missing_properties]
+            intent_analysis['missing_required_properties'] = missing_properties if isinstance(missing_properties, list) else []
+
+            list_all = intent_analysis.get('list_all_resources', False)
+            if isinstance(list_all, str):
+                list_all = list_all.lower() in ('true', 'yes', '1')
+            intent_analysis['list_all_resources'] = bool(list_all)
             
             logger.debug(f"Intent analysis for '{user_input}': {intent_analysis}")
             return intent_analysis
@@ -112,7 +151,11 @@ Respond only with the JSON object:
                 "aws_operation_type": self.analyze_aws_operation_type(user_input),
                 "aws_resource_type": self.extract_resource_type(user_input),
                 "specific_identifier": None,
-                "intent_summary": "Fallback analysis due to LLM error"
+                "aws_region": None,
+                "intent_summary": "Fallback analysis due to LLM error",
+                "resource_properties": {},
+                "missing_required_properties": [],
+                "list_all_resources": 'all' in user_input.lower()
             }
     
     def needs_documentation_lookup(self, user_input: str) -> bool:
@@ -184,7 +227,46 @@ Respond only with the JSON object:
         
         # Default to S3 buckets for general listing
         return 'AWS::S3::Bucket'
-    
+
+    async def _infer_bucket_name(self, user_input: str) -> str | None:
+        """Ask the LLM to extract an S3 bucket name from the user's request"""
+        prompt = f"""
+Extract the S3 bucket name the user wants to create. Respond with valid JSON using this schema:
+{{
+  "BucketName": "name-or-null",
+  "confidence": 0.0-1.0
+}}
+
+Rules:
+- If the user clearly specifies a bucket name, return it exactly as written (lowercase if they provided it that way).
+- If no bucket name is provided, return null for BucketName.
+- Do not invent a name.
+
+User message: "{user_input}"
+"""
+
+        try:
+            response = self.qa_agent.anthropic_client.messages.create(
+                model="claude-3-haiku-20240307",
+                max_tokens=200,
+                messages=[{"role": "user", "content": prompt}]
+            )
+
+            text = response.content[0].text.strip()
+            if text.startswith("```json"):
+                text = text.replace("```json", "").replace("```", "").strip()
+            elif text.startswith("```"):
+                text = text.replace("```", "").strip()
+
+            data = json.loads(text)
+            bucket_name = data.get("BucketName")
+            if isinstance(bucket_name, str) and bucket_name:
+                return bucket_name.strip()
+        except Exception as exc:
+            logger.debug(f"Bucket name inference failed: {exc}")
+
+        return None
+
     async def handle_aws_operations(self, user_input: str, intent_analysis: dict) -> dict:
         """Handle AWS operations through MCP client using LLM intent analysis"""
         try:
@@ -216,18 +298,40 @@ Respond only with the JSON object:
     async def handle_list_operation(self, user_input: str, intent_analysis: dict) -> dict:
         """Handle AWS resource listing operations"""
         resource_type = intent_analysis.get('aws_resource_type', 'AWS::S3::Bucket')
-        
-        result = await self._mcp_client.list_aws_resources(resource_type, max_results=10)
-        
+        region = intent_analysis.get('aws_region')
+        list_all = intent_analysis.get('list_all_resources', False)
+
+        # Use region if specified, otherwise use default
+        page_size = 50 if list_all else 10
+
+        if region:
+            result = await self._mcp_client.list_aws_resources(
+                resource_type,
+                max_results=page_size,
+                region=region,
+                fetch_all=list_all
+            )
+            region_msg = f" in {region}"
+        else:
+            result = await self._mcp_client.list_aws_resources(
+                resource_type,
+                max_results=page_size,
+                fetch_all=list_all
+            )
+            region_msg = ""
+
         if result.get('success'):
             resources = result.get('resources', [])
             return {
                 "success": True,
                 "operation": "list",
                 "resource_type": resource_type,
+                "region": region,
                 "count": len(resources),
                 "resources": resources,
-                "message": f"Found {len(resources)} {resource_type} resources",
+                "list_all": list_all,
+                "more_results_available": result.get('next_token') is not None,
+                "message": f"Found {len(resources)} {resource_type} resources{region_msg}",
                 "intent_summary": intent_analysis.get('intent_summary', 'List resources')
             }
         else:
@@ -236,19 +340,71 @@ Respond only with the JSON object:
                 "operation": "list",
                 "error": result.get('error', 'Unknown error'),
                 "resource_type": resource_type,
+                "region": region,
+                "list_all": list_all,
                 "intent_summary": intent_analysis.get('intent_summary', 'List resources')
             }
     
     async def handle_create_operation(self, user_input: str, intent_analysis: dict) -> dict:
         """Handle AWS resource creation operations"""
         resource_type = intent_analysis.get('aws_resource_type', 'Unknown')
-        
+        desired_state = intent_analysis.get('resource_properties') or {}
+        missing_props = intent_analysis.get('missing_required_properties') or []
+
+        if resource_type == 'AWS::S3::Bucket' and 'BucketName' not in desired_state:
+            if 'BucketName' not in missing_props:
+                missing_props.append('BucketName')
+
+        if not resource_type or resource_type == 'Unknown':
+            return {
+                "success": False,
+                "operation": "create",
+                "resource_type": resource_type,
+                "needs_additional_input": True,
+                "error": "I could not determine which AWS resource you want to create.",
+                "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
+            }
+
+        if resource_type == 'AWS::S3::Bucket' and ('BucketName' in missing_props or 'BucketName' not in desired_state):
+            inferred = await self._infer_bucket_name(user_input)
+            if inferred:
+                desired_state['BucketName'] = inferred
+                missing_props = [prop for prop in missing_props if prop != 'BucketName']
+
+        if missing_props or not desired_state:
+            return {
+                "success": False,
+                "operation": "create",
+                "resource_type": resource_type,
+                "needs_additional_input": True,
+                "missing_properties": missing_props,
+                "error": "Missing required details to create the resource.",
+                "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
+            }
+
+        client_token = str(uuid.uuid4())
+        result = await self._mcp_client.create_aws_resource(
+            resource_type,
+            desired_state,
+            client_token=client_token
+        )
+
+        if result.get('success'):
+            return {
+                "success": True,
+                "operation": "create",
+                "resource_type": resource_type,
+                "desired_state": desired_state,
+                "operation_status": result.get('status'),
+                "operation_id": result.get('operation_id'),
+                "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
+            }
+
         return {
-            "success": True,
+            "success": False,
             "operation": "create",
             "resource_type": resource_type,
-            "message": f"I can help you create {resource_type} resources! Please specify the configuration details you'd like.",
-            "note": "Resource creation requires specific parameters. Please provide more details about what you want to create.",
+            "error": result.get('error', 'Failed to create resource'),
             "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
         }
     
@@ -360,19 +516,73 @@ Respond only with the JSON object:
             aws_result = results['aws_operations']
             if aws_result.get('success'):
                 # Format successful AWS operation results
-                if aws_result.get('operation') == 'list':
+                operation = aws_result.get('operation')
+                if operation == 'list':
                     resources = aws_result.get('resources', [])
                     resource_type = aws_result.get('resource_type', 'resources')
-                    aws_context = f"AWS List Operation: Found {len(resources)} {resource_type}:\n"
-                    for i, resource in enumerate(resources[:5], 1):  # Show first 5
-                        identifier = resource.get('identifier', 'Unknown')
-                        aws_context += f"  {i}. {identifier}\n"
-                    if len(resources) > 5:
-                        aws_context += f"  ... and {len(resources) - 5} more\n"
+                    
+                    region_info = f" in region {aws_result.get('region')}" if aws_result.get('region') else ""
+                    list_all_requested = aws_result.get('list_all', False)
+                    more_results_available = aws_result.get('more_results_available', False)
+                    
+                    if len(resources) == 0:
+                        # Special handling for empty results - prioritize AWS data over documentation
+                        aws_context = f"LIVE AWS DATA: Successfully queried your AWS account{region_info}. Found 0 {resource_type} in your account."
+                        # Clear documentation to prevent fallback to generic info
+                        if 'documentation' in results:
+                            results['documentation'] = {'success': False}
+                    else:
+                        display_resources = resources if list_all_requested else resources[:5]
+                        aws_context = f"LIVE AWS DATA: Found {len(resources)} {resource_type}{region_info}:\n"
+                        for i, resource in enumerate(display_resources, 1):
+                            identifier = resource.get('identifier', 'Unknown')
+                            aws_context += f"  {i}. {identifier}\n"
+                        if not list_all_requested:
+                            if len(resources) > len(display_resources):
+                                aws_context += f"  ... and {len(resources) - len(display_resources)} more\n"
+                            if more_results_available:
+                                aws_context += "  (More results available. Ask to list all to see everything.)\n"
+                        elif more_results_available:
+                            aws_context += "  (Additional results available beyond the current account limits.)\n"
+                elif operation == 'create':
+                    resource_type = aws_result.get('resource_type', 'resource')
+                    desired_state = aws_result.get('desired_state', {})
+                    operation_status = aws_result.get('operation_status', 'IN_PROGRESS')
+                    operation_id = aws_result.get('operation_id')
+                    property_summary = ", ".join(f"{k}={v}" for k, v in desired_state.items()) if desired_state else "configuration provided"
+                    aws_context = (
+                        f"LIVE AWS ACTION: Started creation of {resource_type} with {property_summary}. "
+                        f"Current status: {operation_status}."
+                    )
+                    if operation_id:
+                        aws_context += f" Request token: {operation_id}."
                 else:
-                    aws_context = f"AWS {aws_result.get('operation', 'Operation')}: {aws_result.get('message', 'Completed')}"
+                    aws_context = f"AWS {operation or 'operation'}: {aws_result.get('message', 'Completed')}"
             else:
-                aws_context = f"AWS Operation Failed: {aws_result.get('error', 'Unknown error')}"
+                operation = aws_result.get('operation')
+                if operation == 'list':
+                    resource_type = aws_result.get('resource_type', 'resources')
+                    error_msg = aws_result.get('error', 'Unknown error')
+                    aws_context = (
+                        f"AWS ACTION ERROR: Attempted to list {resource_type} but failed. "
+                        f"Error: {error_msg}."
+                    )
+                elif operation == 'create':
+                    resource_type = aws_result.get('resource_type', 'resource')
+                    if aws_result.get('needs_additional_input'):
+                        missing = aws_result.get('missing_properties', [])
+                        missing_str = ', '.join(missing) if missing else 'additional configuration'
+                        aws_context = (
+                            f"AWS ACTION REQUIRES INPUT: I need more details to create {resource_type}. "
+                            f"Missing: {missing_str}."
+                        )
+                    else:
+                        error_msg = aws_result.get('error', 'Unknown error')
+                        aws_context = (
+                            f"AWS ACTION ERROR: Failed to create {resource_type}. Error: {error_msg}."
+                        )
+                else:
+                    aws_context = f"AWS Operation Failed: {aws_result.get('error', 'Unknown error')}"
         
         # Prepare intent context
         intent_context = ""

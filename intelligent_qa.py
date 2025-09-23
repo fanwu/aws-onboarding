@@ -36,7 +36,25 @@ class IntelligentQAAgent:
     def _build_prompt(self, user_question: str, context: str, aws_context: str) -> str:
         """Build the prompt for Claude"""
         
-        return f"""You are an AWS deployment assistant with access to company documentation including Column6/Siprocal platform design documents. Answer the user's question based on the provided context.
+        if aws_context.startswith("LIVE AWS DATA:"):
+            # When we have live AWS data, prioritize it over documentation
+            return f"""You are an AWS deployment assistant. The user asked about their AWS resources, and I have LIVE DATA from their actual AWS account.
+
+User Question: {user_question}
+
+{aws_context}
+
+Instructions:
+- ALWAYS prioritize and lead with the live AWS data shown above
+- If the AWS data shows 0 resources, clearly state that their AWS account currently has 0 of those resources
+- Do not refer to documentation or general AWS guidance when live data is available
+- Be direct and factual about what exists in their account
+- Use a conversational, helpful tone
+
+Answer:"""
+        else:
+            # Standard documentation-based response
+            return f"""You are an AWS deployment assistant with access to company documentation including Column6/Siprocal platform design documents. Answer the user's question based on the provided context.
 
 User Question: {user_question}
 

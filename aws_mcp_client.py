@@ -169,12 +169,24 @@ class AWSMCPClient:
             logger.error(f"Error calling tool {tool_name}: {e}")
             return {"success": False, "error": str(e)}
     
-    async def list_aws_resources(self, resource_type: str, max_results: int = 20) -> Dict[str, Any]:
+    async def list_aws_resources(
+        self,
+        resource_type: str,
+        max_results: int = 20,
+        region: Optional[str] = None,
+        fetch_all: bool = False
+    ) -> Dict[str, Any]:
         """List AWS resources of a specific type"""
-        return await self.call_tool("aws_list_resources", {
+        arguments = {
             "type_name": resource_type,
             "max_results": max_results
-        })
+        }
+        if region:
+            arguments["region"] = region
+        if fetch_all:
+            arguments["fetch_all"] = True
+            
+        return await self.call_tool("aws_list_resources", arguments)
     
     async def get_aws_resource(self, resource_type: str, identifier: str) -> Dict[str, Any]:
         """Get details of a specific AWS resource"""

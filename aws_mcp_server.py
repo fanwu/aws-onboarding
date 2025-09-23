@@ -132,34 +132,49 @@ class AWSCloudControlClient:
                 'error_code': e.response['Error']['Code']
             }
     
-    async def list_resources(self, type_name: str, max_results: int = 20) -> Dict[str, Any]:
+    async def list_resources(self, type_name: str, max_results: int = 20, fetch_all: bool = False) -> Dict[str, Any]:
         """List AWS resources of a specific type"""
         try:
-            # Debug logging for API call details
-            api_endpoint = self.cloud_control._endpoint.host
-            logger.debug(f"📡 POST {api_endpoint}/")
-            logger.debug(f"   Action: ListResources")
-            logger.debug(f"   TypeName: {type_name}")
-            logger.debug(f"   MaxResults: {max_results}")
-            
-            response = self.cloud_control.list_resources(
-                TypeName=type_name,
-                MaxResults=max_results
-            )
-            
             resources = []
-            for resource in response.get('ResourceDescriptions', []):
-                properties = json.loads(resource['Properties'])
-                resources.append({
-                    'identifier': resource['Identifier'],
-                    'properties': properties
-                })
-            
+            next_token = None
+            page_size = max_results if max_results and max_results > 0 else 50
+            page_size = min(page_size, 50)
+
+            while True:
+                # Debug logging for API call details
+                api_endpoint = self.cloud_control._endpoint.host
+                logger.debug(f"📡 POST {api_endpoint}/")
+                logger.debug(f"   Action: ListResources")
+                logger.debug(f"   TypeName: {type_name}")
+                logger.debug(f"   MaxResults: {page_size}")
+
+                params = {
+                    'TypeName': type_name,
+                    'MaxResults': page_size
+                }
+                if next_token:
+                    params['NextToken'] = next_token
+
+                response = self.cloud_control.list_resources(**params)
+
+                for resource in response.get('ResourceDescriptions', []):
+                    properties = json.loads(resource['Properties'])
+                    resources.append({
+                        'identifier': resource['Identifier'],
+                        'properties': properties
+                    })
+
+                next_token = response.get('NextToken')
+
+                if not fetch_all or not next_token:
+                    break
+
             return {
                 'success': True,
                 'resources': resources,
                 'count': len(resources),
-                'type_name': type_name
+                'type_name': type_name,
+                'next_token': next_token
             }
         except ClientError as e:
             logger.error(f"❌ Failed to list {type_name}: {e}")
@@ -339,6 +354,11 @@ async def handle_list_tools() -> List[Tool]:
                         "type": "integer",
                         "description": "Maximum number of results (default: 20)",
                         "default": 20
+                    },
+                    "fetch_all": {
+                        "type": "boolean",
+                        "description": "Set to true to automatically paginate through all results",
+                        "default": False
                     }
                 },
                 "required": ["type_name"]
@@ -427,10 +447,22 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> Sequence[typ
                 identifier=arguments["identifier"]
             )
         elif name == "aws_list_resources":
-            result = await client.list_resources(
-                type_name=arguments["type_name"],
-                max_results=arguments.get("max_results", 20)
-            )
+            # Use region-specific client if region is provided
+            region = arguments.get("region")
+            fetch_all = arguments.get("fetch_all", False)
+            if region and region != client.region:
+                region_client = AWSCloudControlClient(region=region)
+                result = await region_client.list_resources(
+                    type_name=arguments["type_name"],
+                    max_results=arguments.get("max_results", 20),
+                    fetch_all=fetch_all
+                )
+            else:
+                result = await client.list_resources(
+                    type_name=arguments["type_name"],
+                    max_results=arguments.get("max_results", 20),
+                    fetch_all=fetch_all
+                )
         elif name == "aws_update_resource":
             result = await client.update_resource(
                 type_name=arguments["type_name"],
