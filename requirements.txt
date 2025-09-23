@@ -31,4 +31,5 @@ botocore
 nest_asyncio
 selenium
 pytest
+pytest-asyncio
 requests

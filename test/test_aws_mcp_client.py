@@ -6,6 +6,7 @@ import asyncio
 import sys
 import os
 import logging
+import pytest
 from dotenv import load_dotenv
 
 # Add parent directory to path so we can import our modules
@@ -24,6 +25,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+@pytest.mark.asyncio
 async def test_mcp_client_creation():
     """Test basic MCP client creation"""
     print("\n🔌 Testing MCP Client Creation")
@@ -39,6 +41,7 @@ async def test_mcp_client_creation():
         print(f"   ❌ Failed to create MCP client: {e}")
         return False
 
+@pytest.mark.asyncio
 async def test_mcp_server_startup():
     """Test MCP server startup process"""
     print("\n🚀 Testing MCP Server Startup")
@@ -67,6 +70,7 @@ async def test_mcp_server_startup():
         print(f"   ❌ Error starting MCP server: {e}")
         return False
 
+@pytest.mark.asyncio
 async def test_mcp_server_startup_detailed():
     """Test MCP server startup with detailed error logging"""
     print("\n🔍 Testing MCP Server Startup (Detailed)")
@@ -201,6 +205,7 @@ async def test_mcp_server_startup_detailed():
             await client.server_process.wait()
         return False
 
+@pytest.mark.asyncio
 async def test_direct_server_execution():
     """Test running the MCP server directly to see what happens"""
     print("\n🎯 Testing Direct Server Execution")
@@ -250,6 +255,7 @@ async def test_direct_server_execution():
         print(f"   ❌ Error in direct execution test: {e}")
         return False
 
+@pytest.mark.asyncio
 async def test_mcp_client_operations():
     """Test comprehensive MCP client operations"""
     print("\n🛠️  Testing MCP Client Operations")

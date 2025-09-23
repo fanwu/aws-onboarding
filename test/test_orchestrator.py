@@ -6,6 +6,8 @@ import asyncio
 import sys
 import os
 import logging
+import pytest
+import pytest_asyncio
 from dotenv import load_dotenv
 
 # Add parent directory to path so we can import our modules
@@ -24,12 +26,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-async def test_llm_intent_analysis():
+@pytest_asyncio.fixture
+async def orchestrator():
+    """Create orchestrator instance for tests"""
+    return OnboardingOrchestrator()
+
+@pytest.mark.asyncio
+async def test_llm_intent_analysis(orchestrator):
     """Test LLM-based intent analysis"""
     print("\n🧠 Testing LLM Intent Analysis")
     print("=" * 50)
-    
-    orchestrator = OnboardingOrchestrator()
     
     test_cases = [
         {
@@ -122,14 +128,13 @@ async def test_llm_intent_analysis():
             print(f"   ❌ Error: {e}")
     
     print(f"\n📊 Intent Analysis Results: {passed}/{total} tests passed")
-    return passed == total
+    assert passed == total, f"Only {passed}/{total} intent analysis tests passed"
 
-async def test_end_to_end_conversation():
+@pytest.mark.asyncio
+async def test_end_to_end_conversation(orchestrator):
     """Test end-to-end conversation flow"""
     print("\n💬 Testing End-to-End Conversation Flow")
     print("=" * 50)
-    
-    orchestrator = OnboardingOrchestrator()
     
     test_conversations = [
         {
@@ -163,14 +168,12 @@ async def test_end_to_end_conversation():
             return False
     
     print(f"\n📊 All end-to-end tests completed successfully")
-    return True
 
-async def test_mcp_integration():
+@pytest.mark.asyncio
+async def test_mcp_integration(orchestrator):
     """Test MCP server integration"""
     print("\n🔌 Testing MCP Server Integration")
     print("=" * 40)
-    
-    orchestrator = OnboardingOrchestrator()
     
     try:
         # Ensure setup to initialize MCP client
@@ -185,30 +188,27 @@ async def test_mcp_integration():
             
             if result.get('success'):
                 print(f"   ✅ MCP server integration working: Found {result.get('count', 0)} resources")
-                return True
             else:
                 error_msg = result.get('error', 'Unknown error')
                 if 'Connection lost' in error_msg or 'MCP server closed connection' in error_msg:
                     print(f"   ❌ MCP server failed to start or communicate: {error_msg}")
-                    return False
+                    pytest.fail(f"MCP server failed: {error_msg}")
                 else:
                     print(f"   ✅ MCP server working but AWS operation failed (expected): {error_msg}")
-                    return True
             
         else:
             print("   ❌ MCP client failed to initialize - server startup failed")
-            return False
+            pytest.fail("MCP client failed to initialize")
             
     except Exception as e:
         print(f"   ❌ MCP integration test failed: {e}")
-        return False
+        pytest.fail(f"MCP integration failed: {e}")
 
-async def test_fallback_behavior():
+@pytest.mark.asyncio
+async def test_fallback_behavior(orchestrator):
     """Test fallback behavior when services are unavailable"""
     print("\n🛡️  Testing Fallback Behavior")
     print("=" * 35)
-    
-    orchestrator = OnboardingOrchestrator()
     
     try:
         # Test with orchestrator that might not have MCP client
@@ -216,87 +216,40 @@ async def test_fallback_behavior():
         
         if "not available" in response.lower() or "s3" in response.lower():
             print("   ✅ Graceful fallback behavior working")
-            return True
         else:
             print("   ❌ Unexpected fallback behavior")
-            return False
+            pytest.fail("Unexpected fallback behavior")
             
     except Exception as e:
         print(f"   ❌ Fallback test failed: {e}")
-        return False
+        pytest.fail(f"Fallback test failed: {e}")
 
-async def run_all_tests():
-    """Run all orchestrator tests"""
-    print("🚀 AWS Deployment Assistant Orchestrator Tests")
-    print("=" * 55)
-    
-    tests = [
-        ("LLM Intent Analysis", test_llm_intent_analysis),
-        ("End-to-End Conversation", test_end_to_end_conversation),
-        ("MCP Integration", test_mcp_integration),
-        ("Fallback Behavior", test_fallback_behavior)
-    ]
-    
-    passed = 0
-    total = len(tests)
-    
-    for test_name, test_func in tests:
-        print(f"\n📋 Running: {test_name}")
-        try:
-            if await test_func():
-                print(f"✅ {test_name} - PASSED")
-                passed += 1
-            else:
-                print(f"❌ {test_name} - FAILED")
-        except Exception as e:
-            print(f"❌ {test_name} - ERROR: {e}")
-    
-    print(f"\n📊 Final Results: {passed}/{total} test suites passed")
-    
-    if passed == total:
-        print("🎉 All orchestrator tests passed!")
+# Legacy functions for backwards compatibility
+@pytest.mark.asyncio
+async def test_intent_analysis():
+    """Legacy wrapper for pytest compatibility"""
+    orchestrator = OnboardingOrchestrator()
+    return await test_llm_intent_analysis(orchestrator)
+
+async def run_orchestrator_tests():
+    """Legacy wrapper for pytest compatibility"""
+    orchestrator = OnboardingOrchestrator()
+    try:
+        await test_llm_intent_analysis(orchestrator)
+        await test_end_to_end_conversation(orchestrator)
+        await test_mcp_integration(orchestrator)
+        await test_fallback_behavior(orchestrator)
         return True
-    else:
-        print("⚠️  Some tests failed. Check the output above for details.")
+    except:
         return False
-
-def show_help():
-    """Show help for the test script"""
-    print("AWS Deployment Assistant Orchestrator Tests")
-    print("=" * 45)
-    print()
-    print("Usage:")
-    print("  python test_orchestrator.py [test_name]")
-    print()
-    print("Available tests:")
-    print("  intent       Test LLM intent analysis")
-    print("  conversation Test end-to-end conversation flow")
-    print("  mcp          Test MCP server integration")
-    print("  fallback     Test fallback behavior")
-    print("  all          Run all tests (default)")
-    print("  help         Show this help")
-    print()
-    print("Examples:")
-    print("  python test_orchestrator.py")
-    print("  python test_orchestrator.py intent")
-    print("  python test_orchestrator.py mcp")
 
 if __name__ == "__main__":
-    command = sys.argv[1] if len(sys.argv) > 1 else "all"
-    
-    if command == "help":
-        show_help()
-    elif command == "intent":
-        asyncio.run(test_llm_intent_analysis())
-    elif command == "conversation":
-        asyncio.run(test_end_to_end_conversation())
-    elif command == "mcp":
-        asyncio.run(test_mcp_integration())
-    elif command == "fallback":
-        asyncio.run(test_fallback_behavior())
-    elif command == "all":
-        asyncio.run(run_all_tests())
+    # Legacy command-line interface for backwards compatibility
+    # For pytest usage, run: pytest test/test_orchestrator.py -v
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "legacy":
+        asyncio.run(run_orchestrator_tests())
     else:
-        print(f"Unknown command: {command}")
-        show_help()
-        sys.exit(1)
+        print("This file has been converted to pytest format.")
+        print("Run tests with: pytest test/test_orchestrator.py -v")
+        print("Or run legacy mode with: python test_orchestrator.py legacy")
