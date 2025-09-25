@@ -389,23 +389,50 @@ User message: "{user_input}"
             client_token=client_token
         )
 
-        if result.get('success'):
+        if not result.get('success'):
             return {
-                "success": True,
+                "success": False,
                 "operation": "create",
                 "resource_type": resource_type,
-                "desired_state": desired_state,
-                "operation_status": result.get('status'),
-                "operation_id": result.get('operation_id'),
+                "error": result.get('error', 'Failed to create resource'),
                 "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
             }
 
+        operation_id = result.get('operation_id')
+        operation_status = result.get('status') or result.get('operation_status')
+        status_reason = result.get('status_reason', '')
+        final_status = None
+
+        if operation_id and operation_status in {"IN_PROGRESS", "PENDING", "PENDING_REPLACEMENT"}:
+            final_status = await self._wait_for_operation_completion(operation_id)
+            if final_status:
+                if final_status.get('success', True):
+                    operation_status = final_status.get('status', operation_status)
+                    status_reason = final_status.get('status_reason', status_reason)
+                    result_identifier = final_status.get('identifier')
+                    if result_identifier:
+                        desired_state.setdefault('BucketName', result_identifier)
+                else:
+                    return {
+                        "success": False,
+                        "operation": "create",
+                        "resource_type": resource_type,
+                        "error": final_status.get('error', 'Operation failed'),
+                        "operation_id": operation_id,
+                        "operation_status": final_status.get('status', 'FAILED'),
+                        "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
+                    }
+
         return {
-            "success": False,
+            "success": True,
             "operation": "create",
             "resource_type": resource_type,
-            "error": result.get('error', 'Failed to create resource'),
-            "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
+            "desired_state": desired_state,
+            "operation_status": operation_status,
+            "operation_status_reason": status_reason,
+            "operation_id": operation_id,
+            "intent_summary": intent_analysis.get('intent_summary', 'Create resource'),
+            "final_status": final_status
         }
     
     async def handle_get_operation(self, user_input: str, intent_analysis: dict) -> dict:
@@ -594,3 +621,51 @@ User message: "{user_input}"
         
         # Use the intelligent QA agent to generate response
         return await self.qa_agent.answer_question(user_input, retrieved_docs, full_context)
+
+    async def _wait_for_operation_completion(
+        self,
+        request_token: str,
+        poll_interval: float = 0.5,
+        max_attempts: int = 20
+    ) -> dict | None:
+        """Poll Cloud Control API until operation completes or we timeout"""
+
+        if not self._mcp_client or not request_token:
+            return None
+
+        terminal_statuses = {
+            "SUCCESS",
+            "FAILED",
+            "CANCEL_COMPLETE",
+            "CANCELED",
+            "ROLLED_BACK",
+            "ROLLED_BACK_COMPLETE"
+        }
+
+        last_status = None
+
+        for _ in range(max_attempts):
+            status = await self._mcp_client.get_operation_status(request_token)
+            last_status = status
+
+            if not status.get('success', True):
+                return status
+
+            operation_status = (status.get('status') or '').upper()
+            if operation_status in terminal_statuses:
+                return status
+
+            await asyncio.sleep(max(poll_interval, 0))
+
+        if last_status is None:
+            return {
+                "success": False,
+                "status": "TIMED_OUT",
+                "error": "Operation status unavailable"
+            }
+
+        timeout_status = dict(last_status)
+        timeout_status['success'] = False
+        timeout_status['status'] = timeout_status.get('status', 'TIMED_OUT')
+        timeout_status['error'] = timeout_status.get('error', 'Timed out waiting for AWS operation to complete')
+        return timeout_status

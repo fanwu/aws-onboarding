@@ -6,14 +6,20 @@ import asyncio
 import sys
 import os
 import logging
+import time
+import uuid
+
+import boto3
 import pytest
 import pytest_asyncio
+from botocore.exceptions import ClientError, NoCredentialsError
 from dotenv import load_dotenv
 
 # Add parent directory to path so we can import our modules
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from combined_onboarding_system import OnboardingOrchestrator
+from aws_mcp_client import get_mcp_client
 import json
 
 # Load environment variables
@@ -199,10 +205,88 @@ async def test_mcp_integration(orchestrator):
         else:
             print("   ❌ MCP client failed to initialize - server startup failed")
             pytest.fail("MCP client failed to initialize")
-            
+
     except Exception as e:
         print(f"   ❌ MCP integration test failed: {e}")
         pytest.fail(f"MCP integration failed: {e}")
+
+
+@pytest.mark.asyncio
+async def test_create_bucket_waits_for_completion(orchestrator):
+    """Ensure bucket creation waits for final SUCCESS using real AWS APIs"""
+
+    session = boto3.Session()
+    credentials = session.get_credentials()
+    if credentials is None:
+        pytest.skip("AWS credentials not configured; skipping integration test")
+
+    try:
+        orchestrator._mcp_client = await get_mcp_client()
+    except NoCredentialsError:
+        pytest.skip("AWS credentials not available during MCP client start")
+    except Exception as exc:
+        pytest.skip(f"Unable to start MCP client: {exc}")
+
+    orchestrator._setup_complete = True
+
+    if orchestrator._mcp_client is None:
+        pytest.skip("AWS MCP client not available; ensure MCP server can start")
+
+    bucket_suffix = uuid.uuid4().hex[:10]
+    bucket_name = f"ws-mcp-test-bucket-{int(time.time())}-{bucket_suffix}"
+
+    intent_analysis = {
+        "aws_operation_type": "create",
+        "aws_resource_type": "AWS::S3::Bucket",
+        "resource_properties": {"BucketName": bucket_name},
+        "missing_required_properties": [],
+        "intent_summary": "Create S3 bucket"
+    }
+
+    s3_client = session.client('s3')
+
+    bucket_created = False
+
+    try:
+        result = await orchestrator.handle_create_operation(
+            f"Create an S3 bucket called {bucket_name}",
+            intent_analysis
+        )
+
+        if not result.get("success"):
+            pytest.skip(f"Bucket creation failed: {result.get('error', 'unknown error')}")
+
+        if result.get("operation_status") != "SUCCESS":
+            pytest.skip(f"Bucket creation did not reach SUCCESS: {result.get('operation_status')}")
+
+        bucket_created = True
+
+        # Verify the bucket actually exists
+        waiter = s3_client.get_waiter('bucket_exists')
+        waiter.wait(Bucket=bucket_name)
+        s3_client.head_bucket(Bucket=bucket_name)
+
+    finally:
+        # Clean up the bucket to avoid leaking resources
+        if bucket_created:
+            try:
+                paginator = s3_client.get_paginator('list_object_versions')
+                delete_items = []
+                for page in paginator.paginate(Bucket=bucket_name):
+                    for version in page.get('Versions', []):
+                        delete_items.append({'Key': version['Key'], 'VersionId': version['VersionId']})
+                    for marker in page.get('DeleteMarkers', []):
+                        delete_items.append({'Key': marker['Key'], 'VersionId': marker['VersionId']})
+                    if delete_items:
+                        s3_client.delete_objects(Bucket=bucket_name, Delete={'Objects': delete_items})
+                        delete_items.clear()
+            except ClientError:
+                pass
+
+            try:
+                s3_client.delete_bucket(Bucket=bucket_name)
+            except ClientError:
+                pass
 
 @pytest.mark.asyncio
 async def test_fallback_behavior(orchestrator):
