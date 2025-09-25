@@ -8,7 +8,10 @@ import os
 import asyncio
 import subprocess
 import time
+import uuid
 import requests
+import boto3
+from botocore.exceptions import ClientError
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -24,6 +27,8 @@ class ChatUITester:
         self.streamlit_process = None
         self.driver = None
         self.streamlit_url = "http://localhost:8501"
+        self.aws_session = boto3.Session()
+        self.created_buckets = []
         
     def setup_streamlit(self):
         """Start the Streamlit app"""
@@ -97,7 +102,7 @@ class ChatUITester:
             print(f"❌ Error loading UI: {e}")
             return False
     
-    def send_message_and_wait_for_response(self, message, attempt_number):
+    def send_message_and_wait_for_response(self, message, attempt_number, spinner_timeout=45, response_timeout=30):
         """Send a message and wait for response"""
         print(f"🧪 Attempt {attempt_number}: Sending message '{message}'")
         
@@ -129,8 +134,9 @@ class ChatUITester:
             print(f"   📤 Message sent: '{message}'")
             
             # Wait for spinner to appear (processing started)
+            spinner_appearance_timeout = min(spinner_timeout, 10)
             try:
-                WebDriverWait(self.driver, 5).until(
+                WebDriverWait(self.driver, spinner_appearance_timeout).until(
                     EC.presence_of_element_located((By.CSS_SELECTOR, "[data-testid='stSpinner']"))
                 )
                 print("   ⏳ Processing spinner detected")
@@ -139,7 +145,7 @@ class ChatUITester:
             
             # Wait for spinner to disappear (processing finished)
             try:
-                WebDriverWait(self.driver, 45).until_not(
+                WebDriverWait(self.driver, spinner_timeout).until_not(
                     EC.presence_of_element_located((By.CSS_SELECTOR, "[data-testid='stSpinner']"))
                 )
                 print("   ✅ Processing completed")
@@ -168,7 +174,7 @@ class ChatUITester:
                 return 0
             
             try:
-                WebDriverWait(self.driver, 30).until(
+                WebDriverWait(self.driver, response_timeout).until(
                     lambda driver: count_messages(driver) >= expected_count
                 )
                 
@@ -191,36 +197,48 @@ class ChatUITester:
                     print(f"   📄 Response preview: {response_text[:150]}...")
                     
                     # Check if response contains real AWS data vs generic info
-                    real_bucket_indicators = ['aws-mcp-test-bucket', 'fanwu-ai-test', 'elasticbeanstalk', 'paowang.com']
+                    real_bucket_indicators = [
+                        'aws-mcp-test-bucket',
+                        'fanwu-ai-test',
+                        'elasticbeanstalk',
+                        'paowang.com'
+                    ]
                     generic_indicators = ['Amazon S3', 'AWS Management Console', 'create a bucket']
-                    
-                    has_real_data = any(indicator in response_text for indicator in real_bucket_indicators)
+
+                    lower_response = response_text.lower()
+                    success_language = (
+                        "successfully created" in lower_response
+                        or "bucket creation has completed" in lower_response
+                    )
+
+                    has_real_data = any(indicator in response_text for indicator in real_bucket_indicators) or "LIVE AWS" in response_text
+                    has_real_data = has_real_data or success_language
                     has_generic_info = any(indicator in response_text for indicator in generic_indicators)
-                    
+
                     if has_real_data:
-                        print(f"   ✅ Attempt {attempt_number}: Response contains REAL AWS bucket data!")
-                        return True, "real_data"
+                        print(f"   ✅ Attempt {attempt_number}: Response contains REAL AWS bucket data or confirmation!")
+                        return True, "real_data", response_text
                     elif has_generic_info:
                         print(f"   ❌ Attempt {attempt_number}: Response contains only GENERIC S3 information")
-                        return False, "generic_info"
+                        return False, "generic_info", response_text
                     elif "error" in response_text.lower():
                         print(f"   ❌ Attempt {attempt_number}: Response contains ERROR")
-                        return False, "error"
+                        return False, "error", response_text
                     else:
                         print(f"   ❓ Attempt {attempt_number}: Response content unclear")
                         print(f"   📄 Full response: {response_text}")
-                        return False, "unclear"
+                        return False, "unclear", response_text
                 else:
                     print(f"   ❌ Attempt {attempt_number}: Expected {expected_count} messages, got {final_count}")
-                    return False, "no_response"
+                    return False, "no_response", ""
                     
             except Exception as e:
                 print(f"   ❌ Attempt {attempt_number}: Timeout waiting for response: {e}")
-                return False, "timeout"
+                return False, "timeout", ""
                 
         except Exception as e:
             print(f"   ❌ Attempt {attempt_number}: Error sending message: {e}")
-            return False, "send_error"
+            return False, "send_error", ""
     
     def test_s3_buckets_twice(self):
         """Test asking for S3 buckets twice in a row to catch synchronization issues"""
@@ -232,8 +250,8 @@ class ChatUITester:
         
         # First attempt
         print("\n🥇 FIRST ATTEMPT:")
-        success1, result_type1 = self.send_message_and_wait_for_response(message, 1)
-        results.append((1, success1, result_type1))
+        success1, result_type1, response_text1 = self.send_message_and_wait_for_response(message, 1)
+        results.append((1, success1, result_type1, response_text1))
         
         # Short delay between attempts
         print("\n⏳ Waiting 3 seconds before second attempt...")
@@ -241,14 +259,14 @@ class ChatUITester:
         
         # Second attempt
         print("\n🥈 SECOND ATTEMPT:")
-        success2, result_type2 = self.send_message_and_wait_for_response(message, 2)
-        results.append((2, success2, result_type2))
+        success2, result_type2, response_text2 = self.send_message_and_wait_for_response(message, 2)
+        results.append((2, success2, result_type2, response_text2))
         
         # Analyze results
         print("\n📊 RESULTS ANALYSIS:")
         print("=" * 40)
         
-        for attempt, success, result_type in results:
+        for attempt, success, result_type, _ in results:
             status = "✅ SUCCESS" if success else "❌ FAILED"
             print(f"   Attempt {attempt}: {status} ({result_type})")
         
@@ -283,6 +301,104 @@ class ChatUITester:
             self.streamlit_process.wait()
             print("✅ Streamlit process terminated")
 
+        if self.created_buckets and self.aws_session.get_credentials() is not None:
+            s3_client = self.aws_session.client('s3')
+            for bucket in list(self.created_buckets):
+                try:
+                    self._delete_bucket(s3_client, bucket)
+                    print(f"✅ Deleted test bucket: {bucket}")
+                    self.created_buckets.remove(bucket)
+                except Exception as cleanup_exc:
+                    print(f"⚠️ Failed to delete test bucket {bucket}: {cleanup_exc}")
+
+    def _delete_bucket(self, s3_client, bucket_name):
+        """Delete bucket contents and the bucket itself"""
+        try:
+            paginator = s3_client.get_paginator('list_object_versions')
+            delete_batch = []
+            for page in paginator.paginate(Bucket=bucket_name):
+                for version in page.get('Versions', []):
+                    delete_batch.append({'Key': version['Key'], 'VersionId': version['VersionId']})
+                for marker in page.get('DeleteMarkers', []):
+                    delete_batch.append({'Key': marker['Key'], 'VersionId': marker['VersionId']})
+                if delete_batch:
+                    s3_client.delete_objects(Bucket=bucket_name, Delete={'Objects': delete_batch})
+                    delete_batch.clear()
+        except ClientError:
+            pass
+        try:
+            s3_client.delete_bucket(Bucket=bucket_name)
+        except ClientError:
+            pass
+
+    def test_create_bucket_flow(self):
+        """Ensure UI waits for bucket creation completion and responds with live data"""
+        print("🧪 Testing S3 bucket creation flow with completion wait")
+        print("=" * 60)
+
+        credentials = self.aws_session.get_credentials()
+        if credentials is None:
+            print("⚠️ Skipping bucket creation UI test (no AWS credentials)")
+            return True
+
+        s3_client = self.aws_session.client('s3')
+
+        bucket_suffix = uuid.uuid4().hex[:10]
+        bucket_name = f"ws-mcp-ui-test-{int(time.time())}-{bucket_suffix}"
+
+        message = (
+            f"Create an S3 bucket named {bucket_name} and wait until it finishes creating. "
+            "Let me know the result when it's done."
+        )
+
+        success, result_type, response_text = self.send_message_and_wait_for_response(
+            message,
+            attempt_number=1,
+            spinner_timeout=150,
+            response_timeout=150
+        )
+
+        if not success:
+            print(f"❌ Bucket creation UI flow failed ({result_type})")
+            print(f"   Response: {response_text}")
+            return False
+
+        if bucket_name not in response_text:
+            print("❌ Response did not mention the bucket name")
+            print(f"   Response: {response_text}")
+            return False
+
+        generic_instruction_phrases = [
+            "Open the AWS Management Console",
+            "choose Create bucket",
+            "From the Services menu",
+            "In the S3 console",
+            "Click Create bucket"
+        ]
+        if any(phrase in response_text for phrase in generic_instruction_phrases):
+            print("❌ Response fell back to static documentation instructions")
+            print(f"   Response: {response_text}")
+            return False
+
+        if "LIVE AWS ACTION" not in response_text and "AWS ACTION" not in response_text:
+            print("❌ Response did not indicate live AWS activity")
+            print(f"   Response: {response_text}")
+            return False
+
+        # Record for cleanup
+        self.created_buckets.append(bucket_name)
+
+        try:
+            waiter = s3_client.get_waiter('bucket_exists')
+            waiter.wait(Bucket=bucket_name, WaiterConfig={'Delay': 3, 'MaxAttempts': 40})
+            s3_client.head_bucket(Bucket=bucket_name)
+        except Exception as verify_exc:
+            print(f"⚠️ Unable to verify bucket existence: {verify_exc}")
+            return False
+
+        print("✅ Bucket creation UI flow succeeded")
+        return True
+
 def run_chat_ui_tests():
     """Run all Chat UI tests focusing on synchronization issues"""
     print("💬 Chat UI Tests (Synchronization Focus)")
@@ -304,6 +420,7 @@ def run_chat_ui_tests():
         tests = [
             ("UI Loads", tester.test_ui_loads),
             ("S3 Buckets Twice (Sync Test)", tester.test_s3_buckets_twice),
+            ("Create S3 Bucket (Wait & Confirm)", tester.test_create_bucket_flow),
         ]
         
         passed = 0

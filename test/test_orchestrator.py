@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from combined_onboarding_system import OnboardingOrchestrator
-from aws_mcp_client import get_mcp_client
+from aws_mcp_client import get_mcp_client, cleanup_mcp_client
 import json
 
 # Load environment variables
@@ -244,7 +244,6 @@ async def test_create_bucket_waits_for_completion(orchestrator):
     }
 
     s3_client = session.client('s3')
-
     bucket_created = False
 
     try:
@@ -254,17 +253,19 @@ async def test_create_bucket_waits_for_completion(orchestrator):
         )
 
         if not result.get("success"):
-            pytest.skip(f"Bucket creation failed: {result.get('error', 'unknown error')}")
+            error_text = result.get('error', 'unknown error')
+            if "not initialized" in error_text.lower() or "credentials" in error_text.lower():
+                pytest.skip(f"Bucket creation failed due to environment: {error_text}")
+            pytest.fail(f"Bucket creation failed: {error_text}")
 
-        if result.get("operation_status") != "SUCCESS":
-            pytest.skip(f"Bucket creation did not reach SUCCESS: {result.get('operation_status')}")
-
-        bucket_created = True
+        if (result.get("operation_status") or "").upper() != "SUCCESS":
+            pytest.fail(f"Bucket creation did not reach SUCCESS (status={result.get('operation_status')})")
 
         # Verify the bucket actually exists
         waiter = s3_client.get_waiter('bucket_exists')
-        waiter.wait(Bucket=bucket_name)
+        waiter.wait(Bucket=bucket_name, WaiterConfig={'Delay': 3, 'MaxAttempts': 40})
         s3_client.head_bucket(Bucket=bucket_name)
+        bucket_created = True
 
     finally:
         # Clean up the bucket to avoid leaking resources
@@ -287,6 +288,7 @@ async def test_create_bucket_waits_for_completion(orchestrator):
                 s3_client.delete_bucket(Bucket=bucket_name)
             except ClientError:
                 pass
+        await cleanup_mcp_client()
 
 @pytest.mark.asyncio
 async def test_fallback_behavior(orchestrator):

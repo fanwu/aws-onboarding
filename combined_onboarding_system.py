@@ -399,38 +399,41 @@ User message: "{user_input}"
             }
 
         operation_id = result.get('operation_id')
-        operation_status = result.get('status') or result.get('operation_status')
+        operation_status = (result.get('status') or result.get('operation_status') or '').upper()
         status_reason = result.get('status_reason', '')
         final_status = None
+        operation_confirmed = operation_status == 'SUCCESS'
 
-        if operation_id and operation_status in {"IN_PROGRESS", "PENDING", "PENDING_REPLACEMENT"}:
+        if operation_id and operation_status in {"", "IN_PROGRESS", "PENDING", "PENDING_REPLACEMENT"}:
             final_status = await self._wait_for_operation_completion(operation_id)
             if final_status:
-                if final_status.get('success', True):
-                    operation_status = final_status.get('status', operation_status)
-                    status_reason = final_status.get('status_reason', status_reason)
+                final_status_status = (final_status.get('status') or '').upper()
+                final_status_success = final_status.get('success', True) and final_status_status == 'SUCCESS'
+                if final_status_status:
+                    operation_status = final_status_status
+                if final_status.get('status_reason'):
+                    status_reason = final_status['status_reason']
+                if final_status.get('error') and not status_reason:
+                    status_reason = final_status['error']
+                if final_status_success:
+                    operation_confirmed = True
                     result_identifier = final_status.get('identifier')
                     if result_identifier:
                         desired_state.setdefault('BucketName', result_identifier)
                 else:
-                    return {
-                        "success": False,
-                        "operation": "create",
-                        "resource_type": resource_type,
-                        "error": final_status.get('error', 'Operation failed'),
-                        "operation_id": operation_id,
-                        "operation_status": final_status.get('status', 'FAILED'),
-                        "intent_summary": intent_analysis.get('intent_summary', 'Create resource')
-                    }
+                    operation_confirmed = False
+                    if not status_reason:
+                        status_reason = 'Operation did not reach SUCCESS state'
 
         return {
             "success": True,
             "operation": "create",
             "resource_type": resource_type,
             "desired_state": desired_state,
-            "operation_status": operation_status,
+            "operation_status": operation_status or 'UNKNOWN',
             "operation_status_reason": status_reason,
             "operation_id": operation_id,
+            "operation_confirmed": operation_confirmed,
             "intent_summary": intent_analysis.get('intent_summary', 'Create resource'),
             "final_status": final_status
         }
@@ -574,13 +577,44 @@ User message: "{user_input}"
                 elif operation == 'create':
                     resource_type = aws_result.get('resource_type', 'resource')
                     desired_state = aws_result.get('desired_state', {})
-                    operation_status = aws_result.get('operation_status', 'IN_PROGRESS')
+                    operation_status = (aws_result.get('operation_status') or 'IN_PROGRESS').upper()
                     operation_id = aws_result.get('operation_id')
+                    status_reason = aws_result.get('operation_status_reason', '')
+                    operation_confirmed = aws_result.get('operation_confirmed', False)
+                    resource_identifier = desired_state.get('BucketName') or aws_result.get('identifier')
                     property_summary = ", ".join(f"{k}={v}" for k, v in desired_state.items()) if desired_state else "configuration provided"
-                    aws_context = (
-                        f"LIVE AWS ACTION: Started creation of {resource_type} with {property_summary}. "
-                        f"Current status: {operation_status}."
-                    )
+
+                    if 'documentation' in results:
+                        results['documentation'] = {'success': False}
+                        retrieved_docs = []
+
+                    if operation_confirmed and operation_status == 'SUCCESS':
+                        resource_label = resource_type
+                        if resource_identifier:
+                            resource_label += f" '{resource_identifier}'"
+                        aws_context = f"LIVE AWS ACTION: Successfully created {resource_label}."
+                        if property_summary:
+                            aws_context += f" Properties: {property_summary}."
+                        if status_reason:
+                            aws_context += f" Status detail: {status_reason}."
+                    elif operation_status in {'FAILED', 'TIMED_OUT', 'CANCEL_COMPLETE', 'CANCELED', 'ROLLED_BACK', 'ROLLED_BACK_COMPLETE'}:
+                        aws_context = (
+                            f"AWS ACTION WARNING: Creation of {resource_type} is in status {operation_status}. "
+                            "The create request was submitted, but please verify the bucket manually."
+                        )
+                        if status_reason:
+                            aws_context += f" Details: {status_reason}."
+                        if resource_identifier:
+                            aws_context += f" Requested name: {resource_identifier}."
+                    else:
+                        aws_context = (
+                            f"LIVE AWS ACTION: Creation of {resource_type} is still reporting status {operation_status or 'UNKNOWN'}. "
+                            "I waited for the Cloud Control API but could not confirm completion yet."
+                        )
+                        if status_reason:
+                            aws_context += f" Status detail: {status_reason}."
+                        if resource_identifier:
+                            aws_context += f" Requested name: {resource_identifier}."
                     if operation_id:
                         aws_context += f" Request token: {operation_id}."
                 else:
@@ -608,6 +642,9 @@ User message: "{user_input}"
                         aws_context = (
                             f"AWS ACTION ERROR: Failed to create {resource_type}. Error: {error_msg}."
                         )
+                    if 'documentation' in results:
+                        results['documentation'] = {'success': False}
+                        retrieved_docs = []
                 else:
                     aws_context = f"AWS Operation Failed: {aws_result.get('error', 'Unknown error')}"
         
@@ -625,8 +662,8 @@ User message: "{user_input}"
     async def _wait_for_operation_completion(
         self,
         request_token: str,
-        poll_interval: float = 0.5,
-        max_attempts: int = 20
+        poll_interval: float = 2.0,
+        max_attempts: int = 80
     ) -> dict | None:
         """Poll Cloud Control API until operation completes or we timeout"""
 
