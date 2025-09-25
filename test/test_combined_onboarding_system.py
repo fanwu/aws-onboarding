@@ -212,7 +212,7 @@ async def test_mcp_integration(orchestrator):
 
 
 @pytest.mark.asyncio
-async def test_create_bucket_waits_for_completion(orchestrator):
+async def test_create_bucket_waits_for_completion():
     """Ensure bucket creation waits for final SUCCESS using real AWS APIs"""
 
     session = boto3.Session()
@@ -220,14 +220,22 @@ async def test_create_bucket_waits_for_completion(orchestrator):
     if credentials is None:
         pytest.skip("AWS credentials not configured; skipping integration test")
 
+    # Import and clean up any existing global MCP client to avoid conflicts
+    from aws_mcp_client import cleanup_mcp_client
     try:
-        orchestrator._mcp_client = await get_mcp_client()
+        await cleanup_mcp_client()
+    except:
+        pass  # Ignore cleanup errors
+    
+    # Create a completely fresh orchestrator for this test
+    orchestrator = OnboardingOrchestrator()
+    
+    try:
+        await orchestrator.ensure_setup()
     except NoCredentialsError:
-        pytest.skip("AWS credentials not available during MCP client start")
+        pytest.skip("AWS credentials not available during orchestrator setup")
     except Exception as exc:
-        pytest.skip(f"Unable to start MCP client: {exc}")
-
-    orchestrator._setup_complete = True
+        pytest.skip(f"Unable to setup orchestrator: {exc}")
 
     if orchestrator._mcp_client is None:
         pytest.skip("AWS MCP client not available; ensure MCP server can start")
@@ -288,7 +296,14 @@ async def test_create_bucket_waits_for_completion(orchestrator):
                 s3_client.delete_bucket(Bucket=bucket_name)
             except ClientError:
                 pass
-        await cleanup_mcp_client()
+        # Clean up orchestrator resources
+        if hasattr(orchestrator, '_mcp_client') and orchestrator._mcp_client:
+            try:
+                await orchestrator._mcp_client.stop_server()
+            except (RuntimeError, Exception) as e:
+                # Ignore cleanup errors - they're common in test environments
+                print(f"Note: MCP cleanup error (expected in tests): {e}")
+                pass
 
 @pytest.mark.asyncio
 async def test_fallback_behavior(orchestrator):

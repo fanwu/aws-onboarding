@@ -17,7 +17,7 @@ pytest test/ -v
 
 ## Test Categories
 
-### 🎭 Orchestrator Tests (`test_orchestrator.py`)
+### 🎭 Orchestrator Tests (`test_combined_onboarding_system.py`)
 Tests the main system integration including:
 - LLM intent analysis
 - End-to-end conversation flow  
@@ -25,7 +25,19 @@ Tests the main system integration including:
 - Fallback behavior
 
 ```bash
-pytest test/test_orchestrator.py -v
+pytest test/test_combined_onboarding_system.py -v
+```
+
+### 🗑️ Deletion Workflow Tests (`test_combined_onboarding_system_deletion_*.py`)
+Tests safe S3 bucket deletion workflow:
+- Multi-step confirmation process
+- User confirmation handling
+- Cancellation options
+- UI integration for deletion
+
+```bash
+pytest test/test_combined_onboarding_system_deletion_workflow.py -v
+pytest -m deletion  # Run all deletion tests
 ```
 
 ### 🔌 MCP Server Tests (`test_aws_mcp_server.py`)  
@@ -47,6 +59,16 @@ Tests client-server communication:
 
 ```bash
 pytest test/test_aws_mcp_client.py -v
+```
+
+### 💾 Redis Cache Tests (`test_redis_embedding_cache.py`)
+Tests Redis embedding cache functionality:
+- Cache hit/miss logging
+- Embedding storage and retrieval
+- Cache statistics
+
+```bash
+pytest test/test_redis_embedding_cache.py -v
 ```
 
 ### 🖥️ UI Tests (`test_chat_ui.py`)
@@ -74,6 +96,15 @@ python run_tests.py --aws
 
 # Run only UI tests
 python run_tests.py --ui
+
+# Run orchestrator tests
+python run_tests.py --orchestrator
+
+# Run MCP tests
+python run_tests.py --mcp
+
+# Run deletion workflow tests
+python run_tests.py --deletion
 ```
 
 ### Direct Pytest Usage
@@ -91,10 +122,12 @@ pytest -k "not slow"              # Skip slow tests
 pytest -m aws                     # Only AWS integration tests
 pytest -m "not slow"              # Skip slow tests
 pytest -m ui                      # Only UI tests
+pytest -m deletion                # Only deletion workflow tests
 
 # Specific test files
-pytest test/test_orchestrator.py  # Single test file
-pytest test/test_orchestrator.py::test_llm_intent_analysis  # Single test
+pytest test/test_combined_onboarding_system.py  # Orchestrator tests
+pytest test/test_redis_embedding_cache.py       # Redis cache tests
+pytest test/test_combined_onboarding_system.py::test_llm_intent_analysis  # Single test
 
 # Debug options
 pytest -s                         # Don't capture output (see prints)
@@ -109,12 +142,13 @@ pytest --ff                       # Run failed tests first
 ```
 $ pytest test/ -v
 
-test/test_orchestrator.py::test_llm_intent_analysis PASSED  [25%]
-test/test_orchestrator.py::test_end_to_end_conversation PASSED  [50%]
-test/test_aws_mcp_server.py::test_aws_credentials PASSED  [75%]
-test/test_aws_mcp_server.py::test_list_s3_buckets PASSED  [100%]
+test/test_combined_onboarding_system.py::test_llm_intent_analysis PASSED  [20%]
+test/test_combined_onboarding_system.py::test_end_to_end_conversation PASSED  [40%]
+test/test_aws_mcp_server.py::test_aws_credentials PASSED  [60%]
+test/test_aws_mcp_server.py::test_list_s3_buckets PASSED  [80%]
+test/test_redis_embedding_cache.py::test_cache_logging PASSED  [100%]
 
-======================= 4 passed in 12.34s =======================
+======================= 5 passed in 15.23s =======================
 ```
 
 ### Test Markers
@@ -124,6 +158,7 @@ Tests are marked with categories for easy filtering:
 - `@pytest.mark.aws` - Tests requiring AWS credentials
 - `@pytest.mark.ui` - Tests requiring browser/UI components  
 - `@pytest.mark.integration` - Integration tests
+- `@pytest.mark.deletion` - Deletion workflow tests
 
 ## Environment Setup
 
@@ -209,7 +244,7 @@ REDIS_URL=redis://localhost:6379
 
 2. **Run Single Test with Full Output**
    ```bash
-   pytest test/test_orchestrator.py::test_llm_intent_analysis -v -s --tb=long
+   pytest test/test_combined_onboarding_system.py::test_llm_intent_analysis -v -s --tb=long
    ```
 
 3. **Check Test Setup**

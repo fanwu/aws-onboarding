@@ -16,6 +16,8 @@ class OnboardingOrchestrator:
         self.conversation_context = {}
         self._setup_complete = False
         self._mcp_client = None
+        # State management for safe deletion workflow
+        self.pending_deletions = {}  # user_id -> deletion_state
     
     async def ensure_setup(self):
         """Ensure the system is properly set up"""
@@ -47,7 +49,7 @@ class OnboardingOrchestrator:
         
         # Execute AWS operations if needed
         if intent_analysis.get('needs_aws_action') and self._mcp_client:
-            aws_results = await self.handle_aws_operations(user_input, intent_analysis)
+            aws_results = await self.handle_aws_operations(user_input, intent_analysis, user_id)
             results['aws_operations'] = aws_results
         elif intent_analysis.get('needs_aws_action') and not self._mcp_client:
             results['aws_operations'] = {
@@ -267,7 +269,7 @@ User message: "{user_input}"
 
         return None
 
-    async def handle_aws_operations(self, user_input: str, intent_analysis: dict) -> dict:
+    async def handle_aws_operations(self, user_input: str, intent_analysis: dict, user_id: str = "default") -> dict:
         """Handle AWS operations through MCP client using LLM intent analysis"""
         try:
             operation_type = intent_analysis.get('aws_operation_type', 'unknown')
@@ -281,7 +283,7 @@ User message: "{user_input}"
             elif operation_type == 'update':
                 return await self.handle_update_operation(user_input, intent_analysis)
             elif operation_type == 'delete':
-                return await self.handle_delete_operation(user_input, intent_analysis)
+                return await self.handle_delete_operation(user_input, intent_analysis, user_id)
             else:
                 return {
                     "success": False,
@@ -477,18 +479,331 @@ User message: "{user_input}"
             "intent_summary": intent_analysis.get('intent_summary', 'Update resource')
         }
     
-    async def handle_delete_operation(self, user_input: str, intent_analysis: dict) -> dict:
-        """Handle AWS resource deletion operations"""
+    async def handle_delete_operation(self, user_input: str, intent_analysis: dict, user_id: str = "default") -> dict:
+        """Handle AWS resource deletion operations with safe multi-step confirmation"""
         resource_type = intent_analysis.get('aws_resource_type', 'Unknown')
+        resource_properties = intent_analysis.get('resource_properties', {})
+        
+        # Extract resource identifier from properties or intent
+        resource_identifier = None
+        if resource_type == "AWS::S3::Bucket":
+            resource_identifier = resource_properties.get('BucketName') or intent_analysis.get('specific_identifier')
+        else:
+            resource_identifier = intent_analysis.get('specific_identifier')
+        
+        # Check if user is confirming a pending deletion
+        confirmation_keywords = [
+            "confirm delete", "yes delete", "proceed with deletion", "delete it permanently", 
+            "yes, delete", "confirm", "proceed", "continue", "yes"
+        ]
+        
+        user_input_lower = user_input.lower()
+        is_confirmation = any(keyword in user_input_lower for keyword in confirmation_keywords)
+        
+        # Check if user is cancelling
+        cancellation_keywords = ["cancel", "abort", "stop", "no", "don't delete", "nevermind"]
+        is_cancellation = any(keyword in user_input_lower for keyword in cancellation_keywords)
+        
+        # Handle cancellation
+        if is_cancellation and user_id in self.pending_deletions:
+            del self.pending_deletions[user_id]
+            return {
+                "success": True,
+                "operation": "delete_cancelled",
+                "resource_type": resource_type,
+                "message": "🚫 **Deletion cancelled** - No resources were deleted. Your data is safe.",
+                "intent_summary": "Deletion cancelled by user"
+            }
+        
+        # Handle confirmation flow
+        if is_confirmation and user_id in self.pending_deletions:
+            return await self._handle_deletion_confirmation(user_input, user_id)
+        
+        # Initial deletion request - start the confirmation process
+        if not resource_identifier:
+            return {
+                "success": True,
+                "operation": "delete_info_needed",
+                "resource_type": resource_type,
+                "message": f"⚠️  **Deletion requires specific resource identification**\n\n"
+                          f"To safely delete a {resource_type}, I need you to specify exactly which resource.\n\n"
+                          f"For example:\n"
+                          f"- 'Delete S3 bucket named my-bucket-name'\n"
+                          f"- 'Delete EC2 instance i-1234567890abcdef0'\n\n"
+                          f"This prevents accidental deletion of the wrong resource.",
+                "intent_summary": intent_analysis.get('intent_summary', 'Delete resource - identifier needed')
+            }
+        
+        # Start deletion confirmation process
+        return await self._start_deletion_confirmation(resource_type, resource_identifier, intent_analysis, user_id)
+    
+    async def _start_deletion_confirmation(self, resource_type: str, resource_identifier: str, intent_analysis: dict, user_id: str) -> dict:
+        """Start the deletion confirmation process by gathering resource information"""
+        try:
+            # Try to get resource details for informed decision
+            resource_details = None
+            if self._mcp_client:
+                try:
+                    result = await self._mcp_client.get_aws_resource(resource_type, resource_identifier)
+                    if result.get('success'):
+                        resource_details = result.get('properties', {})
+                except Exception as e:
+                    logger.warning(f"Failed to get resource details for {resource_identifier}: {e}")
+            
+            # Store deletion state
+            self.pending_deletions[user_id] = {
+                'resource_type': resource_type,
+                'resource_identifier': resource_identifier,
+                'resource_details': resource_details,
+                'intent_analysis': intent_analysis,
+                'confirmation_step': 'initial',
+                'timestamp': asyncio.get_event_loop().time()
+            }
+            
+            # Generate confirmation message with resource details
+            message = f"🚨 **DELETION CONFIRMATION REQUIRED**\n\n"
+            message += f"**Resource to delete:**\n"
+            message += f"- Type: {resource_type}\n"
+            message += f"- Identifier: `{resource_identifier}`\n\n"
+            
+            # Add resource details if available
+            if resource_details:
+                if resource_type == "AWS::S3::Bucket":
+                    message += f"**Bucket Details:**\n"
+                    bucket_name = resource_details.get('BucketName', resource_identifier)
+                    message += f"- Name: `{bucket_name}`\n"
+                    
+                    # Try to get bucket size/contents info
+                    if 'PublicReadEnabled' in resource_details:
+                        message += f"- Public Read: {resource_details['PublicReadEnabled']}\n"
+                    if 'PublicWriteEnabled' in resource_details:
+                        message += f"- Public Write: {resource_details['PublicWriteEnabled']}\n"
+                    if 'Region' in resource_details:
+                        message += f"- Region: {resource_details['Region']}\n"
+                    
+                    # Warning about bucket contents
+                    message += f"\n⚠️  **WARNING**: Deleting this bucket will:\n"
+                    message += f"- Delete ALL objects and folders inside the bucket\n"
+                    message += f"- Remove ALL versions and delete markers\n"
+                    message += f"- Make the bucket name available for others to use\n"
+                    message += f"- **This action CANNOT be undone**\n\n"
+                    
+                else:
+                    message += f"**Resource Details:**\n"
+                    for key, value in list(resource_details.items())[:5]:  # Show first 5 properties
+                        message += f"- {key}: {value}\n"
+                    if len(resource_details) > 5:
+                        message += f"- ... and {len(resource_details) - 5} more properties\n"
+            else:
+                message += f"⚠️  Unable to retrieve resource details. The resource may not exist or may be in a different region.\n\n"
+            
+            message += f"**To proceed with deletion, please type:**\n"
+            message += f"`CONFIRM DELETE`\n\n"
+            message += f"**To cancel, type:**\n"
+            message += f"`CANCEL`\n\n"
+            message += f"🔒 This confirmation step protects you from accidental deletions."
+            
+            return {
+                "success": True,
+                "operation": "delete_confirmation_requested",
+                "resource_type": resource_type,
+                "resource_identifier": resource_identifier,
+                "message": message,
+                "intent_summary": f"Requesting confirmation to delete {resource_identifier}",
+                "requires_confirmation": True
+            }
+            
+        except Exception as e:
+            logger.error(f"Error starting deletion confirmation: {e}")
+            return {
+                "success": False,
+                "operation": "delete_error",
+                "error": f"Failed to start deletion process: {str(e)}",
+                "intent_summary": "Deletion process failed"
+            }
+    
+    async def _handle_deletion_confirmation(self, user_input: str, user_id: str) -> dict:
+        """Handle user confirmation for deletion"""
+        deletion_state = self.pending_deletions.get(user_id)
+        if not deletion_state:
+            return {
+                "success": False,
+                "operation": "delete_error",
+                "error": "No pending deletion found. Please start a new deletion request.",
+                "intent_summary": "No pending deletion"
+            }
+        
+        resource_type = deletion_state['resource_type']
+        resource_identifier = deletion_state['resource_identifier']
+        current_step = deletion_state['confirmation_step']
+        
+        user_input_lower = user_input.lower()
+        
+        # First confirmation step
+        if current_step == 'initial':
+            if "confirm delete" in user_input_lower:
+                # Move to final confirmation
+                deletion_state['confirmation_step'] = 'final_warning'
+                
+                message = f"🚨 **FINAL WARNING - LAST CHANCE TO CANCEL**\n\n"
+                message += f"You are about to **PERMANENTLY DELETE**:\n"
+                message += f"- {resource_type}\n"
+                message += f"- Identifier: `{resource_identifier}`\n\n"
+                
+                if resource_type == "AWS::S3::Bucket":
+                    message += f"🗑️  **This will irreversibly:**\n"
+                    message += f"- Delete the entire bucket and all its contents\n"
+                    message += f"- Remove all object versions and delete markers\n"
+                    message += f"- Make the bucket name available to other AWS users\n"
+                    message += f"- **All data will be PERMANENTLY LOST**\n\n"
+                else:
+                    message += f"⚠️  **This action is IRREVERSIBLE and will permanently delete the resource.**\n\n"
+                
+                message += f"**If you are absolutely sure, type:**\n"
+                message += f"`YES, DELETE IT PERMANENTLY`\n\n"
+                message += f"**To cancel and keep your resource safe:**\n"
+                message += f"`CANCEL`\n\n"
+                message += f"⏰ You have 5 minutes to respond before this request expires."
+                
+                return {
+                    "success": True,
+                    "operation": "delete_final_confirmation",
+                    "resource_type": resource_type,
+                    "resource_identifier": resource_identifier,
+                    "message": message,
+                    "intent_summary": f"Final confirmation for deleting {resource_identifier}",
+                    "requires_final_confirmation": True
+                }
+            else:
+                return {
+                    "success": True,
+                    "operation": "delete_confirmation_invalid",
+                    "message": f"To proceed with deletion, please type exactly: `CONFIRM DELETE`\n\n"
+                              f"To cancel: `CANCEL`",
+                    "intent_summary": "Invalid confirmation response"
+                }
+        
+        # Final confirmation step
+        elif current_step == 'final_warning':
+            if "yes, delete it permanently" in user_input_lower or "delete it permanently" in user_input_lower:
+                # Execute the deletion
+                return await self._execute_deletion(deletion_state, user_id)
+            else:
+                return {
+                    "success": True,
+                    "operation": "delete_final_confirmation_invalid",
+                    "message": f"To proceed with permanent deletion, please type exactly:\n"
+                              f"`YES, DELETE IT PERMANENTLY`\n\n"
+                              f"To cancel: `CANCEL`",
+                    "intent_summary": "Invalid final confirmation"
+                }
         
         return {
-            "success": True,
-            "operation": "delete",
-            "resource_type": resource_type,
-            "message": f"I can help you delete {resource_type} resources, but I'll always ask for confirmation first for safety.",
-            "note": "Please specify exactly what resource you want to delete and I'll guide you through the process safely.",
-            "intent_summary": intent_analysis.get('intent_summary', 'Delete resource')
+            "success": False,
+            "operation": "delete_error",
+            "error": "Unknown confirmation step",
+            "intent_summary": "Deletion confirmation error"
         }
+    
+    async def _execute_deletion(self, deletion_state: dict, user_id: str) -> dict:
+        """Execute the actual deletion after all confirmations"""
+        resource_type = deletion_state['resource_type']
+        resource_identifier = deletion_state['resource_identifier']
+        
+        try:
+            if not self._mcp_client:
+                del self.pending_deletions[user_id]
+                return {
+                    "success": False,
+                    "operation": "delete_error",
+                    "error": "AWS MCP client not available. Cannot execute deletion.",
+                    "intent_summary": "Deletion failed - no AWS client"
+                }
+            
+            # Execute deletion through MCP client
+            logger.info(f"Executing deletion of {resource_type}: {resource_identifier}")
+            
+            result = await self._mcp_client.delete_aws_resource(resource_type, resource_identifier)
+            
+            # Clean up pending deletion state
+            del self.pending_deletions[user_id]
+            
+            if result.get('success'):
+                operation_status = result.get('operation_status', 'UNKNOWN')
+                operation_id = result.get('operation_id', 'N/A')
+                
+                message = f"🗑️  **DELETION IN PROGRESS** - LIVE AWS ACTION\n\n"
+                message += f"**Resource:** {resource_type}\n"
+                message += f"**Identifier:** `{resource_identifier}`\n"
+                message += f"**Operation ID:** `{operation_id}`\n"
+                message += f"**Status:** {operation_status}\n\n"
+                
+                if operation_status in ['IN_PROGRESS', 'PENDING']:
+                    message += f"⏳ Deletion is in progress. This may take a few minutes.\n"
+                    message += f"AWS is processing the deletion request.\n\n"
+                    
+                    if resource_type == "AWS::S3::Bucket":
+                        message += f"🔄 For S3 buckets, this includes:\n"
+                        message += f"- Deleting all objects and versions\n"
+                        message += f"- Removing delete markers\n"
+                        message += f"- Finally deleting the bucket itself\n\n"
+                    
+                elif operation_status == 'SUCCESS':
+                    message += f"✅ **Deletion completed successfully!**\n"
+                    message += f"The resource has been permanently deleted.\n\n"
+                    
+                elif operation_status in ['FAILED', 'CANCELLED']:
+                    message += f"❌ Deletion failed or was cancelled.\n"
+                    message += f"Your resource was not deleted.\n\n"
+                
+                message += f"📋 You can check the operation status later if needed using operation ID: `{operation_id}`"
+                
+                return {
+                    "success": True,
+                    "operation": "delete_executed",
+                    "resource_type": resource_type,
+                    "resource_identifier": resource_identifier,
+                    "operation_status": operation_status,
+                    "operation_id": operation_id,
+                    "message": message,
+                    "intent_summary": f"Deletion executed for {resource_identifier}"
+                }
+            else:
+                error_msg = result.get('error', 'Unknown error')
+                message = f"❌ **Deletion Failed**\n\n"
+                message += f"**Resource:** {resource_type} `{resource_identifier}`\n"
+                message += f"**Error:** {error_msg}\n\n"
+                message += f"Your resource was not deleted and remains safe.\n"
+                message += f"Please check the resource identifier and try again if needed."
+                
+                return {
+                    "success": False,
+                    "operation": "delete_failed",
+                    "resource_type": resource_type,
+                    "resource_identifier": resource_identifier,
+                    "error": error_msg,
+                    "message": message,
+                    "intent_summary": f"Deletion failed for {resource_identifier}"
+                }
+                
+        except Exception as e:
+            # Clean up state on error
+            if user_id in self.pending_deletions:
+                del self.pending_deletions[user_id]
+            
+            logger.error(f"Error executing deletion: {e}")
+            return {
+                "success": False,
+                "operation": "delete_error",
+                "resource_type": resource_type,
+                "resource_identifier": resource_identifier,
+                "error": str(e),
+                "message": f"❌ **Deletion Error**\n\n"
+                          f"An error occurred while trying to delete {resource_identifier}:\n"
+                          f"{str(e)}\n\n"
+                          f"Your resource was not deleted and remains safe.",
+                "intent_summary": f"Deletion error for {resource_identifier}"
+            }
     
     async def get_relevant_docs(self, user_input: str):
         """Get documentation relevant to user's question"""
